@@ -366,6 +366,11 @@ const EXTRA_SLASH_COMMANDS = [
     description: "Rescan project and global skills and refresh commands in T3 Code (0 tokens)",
   },
   {
+    name: "clear",
+    description: "Clear J-Code & T3 model caches and reload available models (0 tokens)",
+    input: { hint: "[models | cache]" },
+  },
+  {
     name: "skills",
     description: "List discovered project and global skills for the active workspace (0 tokens)",
     input: { hint: "[project | all | <filter>]" },
@@ -447,84 +452,25 @@ const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max
 const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh", "max", "minimal", "xlow", "none", "off"];
 const EFFORT_SORT_ORDER = ["none", "off", "minimal", "xlow", "low", "medium", "high", "xhigh", "max"];
 
-const MODEL_FAMILY_ORDER = [
-  "gemini",
-  "claude",
-  "gpt",
-  "o",
-  "codex",
-  "deepseek",
-  "qwen",
-  "glm",
-  "grok",
-  "kimi",
-  "minimax",
-  "mimo",
-  "hy",
-];
-
-const MODEL_TIER_PRIORITY = {
-  ultra: -3,
-  max: -2,
-  pro: -1,
-  hydrogen: 1,
-  neon: 2,
-  carbon: 3,
-  argon: 4,
-  opus: 1,
-  sonnet: 2,
-  fable: 3,
-  haiku: 4,
-  plus: 4,
-  flash: 5,
-  mini: 6,
-  lite: 7,
-};
-
-const MODEL_MODIFIER_RE = /(?:^|[-.\[])(sonar|tiered|thinking|preview|decision|fast|web|contributor|free)(?:$|[-.\]])/g;
-
 function parseModelSortKey(rawName) {
   const lower = String(rawName || "").toLowerCase();
-  let family = "";
-  const knownMatch = lower.match(
-    /^(gemini|claude|gpt|codex|deepseek|qwen|glm|grok|kimi|minimax|mimo|hy|muse-spark|longcat|step|jev|beam|iceman)(?=$|[-.\d])/
-  );
-  if (knownMatch) {
-    family = knownMatch[1];
-  } else if (/^o\d+/.test(lower)) {
-    family = "o";
-  } else {
-    family = lower.match(/^([a-z]+)/)?.[1] || lower;
-  }
-
-  const familyIdx = MODEL_FAMILY_ORDER.indexOf(family);
-  const familyRank = familyIdx >= 0 ? familyIdx : MODEL_FAMILY_ORDER.length;
-
+  const family = lower.match(/^([a-z]+)/)?.[1] || lower;
   const rest = lower.startsWith(family) ? lower.slice(family.length) : lower;
   const verMatch = rest.match(/(?:^|[-_a-z])(\d+)(?:[.\-](\d{1,3}))?(?=$|[-_a-z\[])/);
   const major = verMatch ? Number(verMatch[1]) : -1;
   const minor = verMatch && verMatch[2] !== undefined ? Number(verMatch[2]) : verMatch ? 0 : -1;
+  const segmentCount = lower.split(/[-\[]+/).filter(Boolean).length;
 
-  let tierRank = 0;
-  for (const token of lower.split(/[-.\[\]]+/)) {
-    const p = MODEL_TIER_PRIORITY[token];
-    if (p !== undefined && (tierRank === 0 || p < tierRank)) tierRank = p;
-  }
-
-  const modifierCount = (lower.match(MODEL_MODIFIER_RE) || []).length;
-
-  return { family, familyRank, major, minor, tierRank, modifierCount };
+  return { family, major, minor, segmentCount };
 }
 
 function compareModelNames(a, b) {
   const ka = parseModelSortKey(a);
   const kb = parseModelSortKey(b);
-  if (ka.familyRank !== kb.familyRank) return ka.familyRank - kb.familyRank;
   if (ka.family !== kb.family) return ka.family.localeCompare(kb.family);
   if (ka.major !== kb.major) return kb.major - ka.major;
   if (ka.minor !== kb.minor) return kb.minor - ka.minor;
-  if (ka.tierRank !== kb.tierRank) return ka.tierRank - kb.tierRank;
-  if (ka.modifierCount !== kb.modifierCount) return ka.modifierCount - kb.modifierCount;
+  if (ka.segmentCount !== kb.segmentCount) return ka.segmentCount - kb.segmentCount;
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
 }
 
@@ -566,7 +512,7 @@ function refreshCatalogCacheAsync(binMtimeMs) {
   } catch {}
 }
 
-function loadCatalog() {
+function loadCatalog(options = {}) {
   const exposedList = []; // { id, name, providerPrefix, jcodeTarget }
   const idToTarget = new Map(); // exposedId -> "prefix:jcodeModel"
   const rawToExposed = new Map(); // "prefix:rawModel" or "rawModel" -> exposedId
@@ -575,23 +521,25 @@ function loadCatalog() {
   const binMtimeMs = getJcodeBinaryMtimeMs();
   let routes = [];
   let cacheHit = false;
-  try {
-    if (fs.existsSync(MODEL_CATALOG_CACHE_PATH)) {
-      const cached = JSON.parse(fs.readFileSync(MODEL_CATALOG_CACHE_PATH, "utf8"));
-      if (
-        cached &&
-        Array.isArray(cached.routes) &&
-        cached.routes.length > 0 &&
-        cached.mtimeMs === binMtimeMs
-      ) {
-        routes = cached.routes;
-        cacheHit = true;
-        if (Date.now() - (Number(cached.cachedAt) || 0) > MODEL_CATALOG_CACHE_TTL_MS) {
-          refreshCatalogCacheAsync(binMtimeMs);
+  if (!options.bypassCache) {
+    try {
+      if (fs.existsSync(MODEL_CATALOG_CACHE_PATH)) {
+        const cached = JSON.parse(fs.readFileSync(MODEL_CATALOG_CACHE_PATH, "utf8"));
+        if (
+          cached &&
+          Array.isArray(cached.routes) &&
+          cached.routes.length > 0 &&
+          cached.mtimeMs === binMtimeMs
+        ) {
+          routes = cached.routes;
+          cacheHit = true;
+          if (Date.now() - (Number(cached.cachedAt) || 0) > MODEL_CATALOG_CACHE_TTL_MS) {
+            refreshCatalogCacheAsync(binMtimeMs);
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   if (!cacheHit) {
     try {
@@ -698,7 +646,7 @@ function loadCatalog() {
   return { exposedList, idToTarget, rawToExposed, variantsByExposedId };
 }
 
-const catalog = loadCatalog();
+let catalog = loadCatalog();
 let lastRequestedExposedId = null;
 let currentExposedModelId = catalog.exposedList[0]?.id || "antigravity/default";
 let currentEffort = "medium";
@@ -713,6 +661,7 @@ const knownCommands = new Set([
   "status",
   "help",
   "reload",
+  "clear",
   "skills",
   "provider",
   "swarm",
@@ -1522,6 +1471,7 @@ function handleLocalSlashCommand(msg) {
   const isStatus = text === "/status" || text.startsWith("/status ");
   const isHelp = text === "/help" || text.startsWith("/help ");
   const isReload = text === "/reload" || text.startsWith("/reload ");
+  const isClear = text === "/clear" || text.startsWith("/clear ");
   const isSkills = text === "/skills" || text.startsWith("/skills ");
   const isProvider = text === "/provider" || text.startsWith("/provider ");
   if (
@@ -1537,6 +1487,7 @@ function handleLocalSlashCommand(msg) {
     !isStatus &&
     !isHelp &&
     !isReload &&
+    !isClear &&
     !isSkills &&
     !isProvider
   ) {
@@ -1615,6 +1566,54 @@ function handleLocalSlashCommand(msg) {
       ...(projectSkills.length > 0
         ? ["", "Workspace skills:", ...projectSkills.map((s) => `  $${s.name}  (${s.path})`)]
         : []),
+    ].join("\n");
+  } else if (isClear) {
+    const t3CachePath = path.join(T3_DIR, "caches", "jcode.json");
+    const clearedFiles = [];
+    for (const target of [MODEL_CATALOG_CACHE_PATH, t3CachePath]) {
+      try {
+        if (fs.existsSync(target)) {
+          fs.rmSync(target, { force: true });
+          clearedFiles.push(target);
+        }
+      } catch {}
+    }
+    catalog = loadCatalog({ bypassCache: true });
+    if (typeof sessionId === "string" && sessionId && catalog.exposedList.length > 0) {
+      const modelOptions = catalog.exposedList.map((entry) => ({
+        value: entry.id,
+        name: entry.name,
+      }));
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "config_options_update",
+              configOptions: [
+                {
+                  id: "model",
+                  name: "Model",
+                  category: "model",
+                  type: "select",
+                  currentValue: currentExposedModelId,
+                  options: modelOptions,
+                },
+              ],
+            },
+          },
+        }) + "\n"
+      );
+    }
+    const providers = [...new Set(catalog.exposedList.map((e) => e.providerPrefix))];
+    output = [
+      `Cleared model caches and reloaded catalog (${catalog.exposedList.length} models across ${providers.length} providers: ${providers.join(", ") || "none"}).`,
+      ...(clearedFiles.length > 0
+        ? ["Cleared files:", ...clearedFiles.map((f) => `  - ${f}`)]
+        : ["No stale cache files were present; catalog refreshed directly from jcode."]),
+      "Refresh the J-Code provider in T3 Settings (or open a new thread) if the model picker still shows old entries.",
     ].join("\n");
   } else if (isSkills) {
     const arg = text.slice(7).trim().toLowerCase();

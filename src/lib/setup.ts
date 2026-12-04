@@ -14,6 +14,34 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.renameSync(tmp, filePath);
 }
 
+export function clearModelCaches(): string[] {
+  const targets = [
+    path.join(JCODE_DIR, "acp-model-catalog-cache.json"),
+    path.join(T3_DIR, "caches", "jcode.json"),
+  ];
+  const cleared: string[] = [];
+  for (const target of targets) {
+    if (fs.existsSync(target)) {
+      fs.rmSync(target, { force: true });
+      cleared.push(target);
+    }
+  }
+  return cleared;
+}
+
+export function runClear(): void {
+  const cleared = clearModelCaches();
+  if (cleared.length === 0) {
+    console.log("No J-Code / T3 model caches found to clear.");
+  } else {
+    console.log("Cleared model caches:");
+    for (const filePath of cleared) {
+      console.log(`  - ${filePath}`);
+    }
+  }
+  console.log("Refresh the J-Code provider in T3 Settings (or open a new thread) to reload models.");
+}
+
 export function runSetup(): void {
   const runtimeBin = resolvePreferredRuntime();
   const acpEntry = distScript("cli.js");
@@ -61,9 +89,8 @@ export function runSetup(): void {
   mcpConfig.servers = servers;
   writeJsonAtomic(mcpPath, mcpConfig);
 
-  // 3. Clear T3 jcode provider cache so T3 re-probes cleanly
-  const cachePath = path.join(T3_DIR, "caches", "jcode.json");
-  if (fs.existsSync(cachePath)) fs.rmSync(cachePath, { force: true });
+  // 3. Clear T3 & wrapper model caches so T3 re-probes cleanly
+  clearModelCaches();
 
   console.log("Configured J-Code ACP for T3 Code:");
   console.log(`  Runtime:     ${runtimeBin}`);

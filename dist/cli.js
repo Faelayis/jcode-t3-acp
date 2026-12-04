@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { runDoctor, runSetup } from "./lib/setup.js";
+import { runClear, runDoctor, runSetup } from "./lib/setup.js";
 const __dir = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -13,6 +13,7 @@ function printHelp() {
 Usage:
   jcode-t3-acp              Run ACP wrapper over stdio (used by T3 Code)
   jcode-t3-acp setup        Configure T3 Code settings.json & ~/.jcode/mcp.json
+  jcode-t3-acp clear        Clear J-Code & T3 Code model caches
   jcode-t3-acp doctor       Check runtime, binaries, and config paths
   jcode-t3-acp mcp-bridge   Run T3 Code HTTP->stdio MCP bridge
   jcode-t3-acp switch-ag    Run Antigravity account switcher (pass args through)
@@ -31,6 +32,10 @@ if (cmd === "--version" || cmd === "-v") {
 }
 if (cmd === "setup") {
     runSetup();
+    process.exit(0);
+}
+if (cmd === "clear" || cmd === "clear-cache") {
+    runClear();
     process.exit(0);
 }
 if (cmd === "doctor") {

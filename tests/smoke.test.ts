@@ -24,6 +24,30 @@ describe("jcode-t3-acp CLI", () => {
     assert.match(out, /JCODE_BIN/);
   });
 
+  it("clears J-Code and T3 model caches via clear subcommand", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-clear-test-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const jcodeCache = path.join(jcodeHome, "acp-model-catalog-cache.json");
+      const t3Cache = path.join(t3Home, "caches", "jcode.json");
+      fs.mkdirSync(path.dirname(jcodeCache), { recursive: true });
+      fs.mkdirSync(path.dirname(t3Cache), { recursive: true });
+      fs.writeFileSync(jcodeCache, "{}\n", "utf8");
+      fs.writeFileSync(t3Cache, "{}\n", "utf8");
+
+      const out = execFileSync(process.execPath, [cliPath, "clear"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.match(out, /Cleared model caches/);
+      assert.equal(fs.existsSync(jcodeCache), false);
+      assert.equal(fs.existsSync(t3Cache), false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("mcp-bridge responds to initialize and ping over stdio", async () => {
     const child = spawn(process.execPath, [bridgePath], { stdio: ["pipe", "pipe", "pipe"] });
     const responses: Array<Record<string, unknown>> = [];
@@ -189,7 +213,7 @@ describe("jcode-t3-acp CLI", () => {
 
       assert.ok(commandsUpdate, "expected available_commands_update");
       const names = new Set(commandsUpdate.map((c) => c.name));
-      for (const cmd of ["status", "help", "reload", "skills", "provider", "ag", "usage", "fallback"]) {
+      for (const cmd of ["status", "help", "reload", "clear", "skills", "provider", "ag", "usage", "fallback"]) {
         assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
       }
       for (const skill of ["$demo-agent", "$demo-cmd", "$demo-cursor", "$demo-opencode"]) {
