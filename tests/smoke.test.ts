@@ -198,6 +198,14 @@ describe("jcode-t3-acp CLI", () => {
       const g25Idx = modelIds.indexOf("antigravity/gemini-2.5-flash");
       if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
       if (g3Idx >= 0 && g25Idx >= 0) assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
+      const g4Model = availableModels.find((m) => m.modelId === "antigravity/gemini-4-hydrogen");
+      if (g4Model) {
+        assert.equal(g4Model.name, "Gemini 4 Hydrogen (Antigravity)");
+      }
+      for (const m of availableModels) {
+        assert.match(m.name, /^[A-Z0-9]/, `expected capitalized model display name, got "${m.name}"`);
+        assert.ok(!m.name.includes("_"), `unexpected raw underscore in model display name "${m.name}"`);
+      }
       const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
       const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
       assert.ok(effortOpt, "expected reasoning_effort configOption");

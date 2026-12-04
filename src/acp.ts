@@ -447,6 +447,9 @@ const PROVIDER_PREFIX_MAP = {
 };
 
 const PROVIDER_ORDER = ["Antigravity", "OpenAI", "Copilot", "OpenCode Go", "Anthropic", "Gemini", "OpenRouter"];
+const PREFIX_PROVIDER_MAP = Object.fromEntries(
+  Object.entries(PROVIDER_PREFIX_MAP).map(([provider, prefix]) => [prefix, provider])
+);
 const EXCLUDED_PATTERNS = [/^tab_/, /-image$/];
 const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max)$/;
 const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh", "max", "minimal", "xlow", "none", "off"];
@@ -472,6 +475,48 @@ function compareModelNames(a, b) {
   if (ka.minor !== kb.minor) return kb.minor - ka.minor;
   if (ka.segmentCount !== kb.segmentCount) return ka.segmentCount - kb.segmentCount;
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+}
+
+function formatModelDisplayName(rawName) {
+  const input = String(rawName || "").trim();
+  if (!input) return "";
+
+  const tags = [];
+  const base = input.replace(/\[([^\]]+)\]/g, (_, tag) => {
+    const trimmed = String(tag || "").trim();
+    if (trimmed) tags.push(`[${trimmed}]`);
+    return "";
+  });
+
+  const rawTokens = base.split(/[-_\s]+/).filter(Boolean);
+  const mergedTokens = [];
+  for (const token of rawTokens) {
+    const prev = mergedTokens[mergedTokens.length - 1];
+    if (prev && /^\d{1,2}$/.test(prev) && /^\d{1,2}$/.test(token)) {
+      mergedTokens[mergedTokens.length - 1] = `${prev}.${token}`;
+    } else {
+      mergedTokens.push(token);
+    }
+  }
+
+  const formatted = mergedTokens.map((word) => {
+    if (/^\d+(?:\.\d+)*$/.test(word)) return word;
+    if (word.length > 1 && word === word.toUpperCase()) return word;
+    return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+  });
+
+  return [...formatted, ...tags].join(" ");
+}
+
+function formatExposedModelName(exposedId) {
+  const str = String(exposedId || "").trim();
+  if (!str) return "";
+  const slashIdx = str.indexOf("/");
+  if (slashIdx === -1) return formatModelDisplayName(str);
+  const prefix = str.slice(0, slashIdx);
+  const slug = str.slice(slashIdx + 1);
+  const providerName = PREFIX_PROVIDER_MAP[prefix] || formatModelDisplayName(prefix);
+  return `${formatModelDisplayName(slug)} (${providerName})`;
 }
 
 function getJcodeBinaryMtimeMs() {
@@ -606,7 +651,12 @@ function loadCatalog(options = {}) {
 
         const exposedId = `${prefix}/${base}`;
         const target = `${prefix}:${defaultRaw}`;
-        exposedList.push({ id: exposedId, name: `${base} (${providerName})`, providerPrefix: prefix, jcodeTarget: target });
+        exposedList.push({
+          id: exposedId,
+          name: `${formatModelDisplayName(base)} (${providerName})`,
+          providerPrefix: prefix,
+          jcodeTarget: target,
+        });
         idToTarget.set(exposedId, target);
         idToTarget.set(base, target);
 
@@ -634,7 +684,12 @@ function loadCatalog(options = {}) {
       for (const raw of sortedModels) {
         const exposedId = `${prefix}/${raw}`;
         const target = `${prefix}:${raw}`;
-        exposedList.push({ id: exposedId, name: `${raw} (${providerName})`, providerPrefix: prefix, jcodeTarget: target });
+        exposedList.push({
+          id: exposedId,
+          name: `${formatModelDisplayName(raw)} (${providerName})`,
+          providerPrefix: prefix,
+          jcodeTarget: target,
+        });
         idToTarget.set(exposedId, target);
         rawToExposed.set(`${prefix}:${raw}`, exposedId);
         if (!rawToExposed.has(raw)) rawToExposed.set(raw, exposedId);
@@ -1089,7 +1144,7 @@ function rewriteConfigOptions(configOptions) {
       name: entry.name,
     }));
     if (mappedCurrent && !options.some((o) => o.value === mappedCurrent)) {
-      options.unshift({ value: mappedCurrent, name: mappedCurrent });
+      options.unshift({ value: mappedCurrent, name: formatExposedModelName(mappedCurrent) });
     }
     return {
       ...opt,
@@ -1115,7 +1170,7 @@ function rewriteModelsBlock(models) {
     };
   });
   if (mappedCurrent && !availableModels.some((m) => m.modelId === mappedCurrent)) {
-    availableModels.unshift({ modelId: mappedCurrent, name: mappedCurrent });
+    availableModels.unshift({ modelId: mappedCurrent, name: formatExposedModelName(mappedCurrent) });
   }
   return {
     ...models,
