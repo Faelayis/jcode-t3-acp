@@ -447,6 +447,87 @@ const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max
 const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh", "max", "minimal", "xlow", "none", "off"];
 const EFFORT_SORT_ORDER = ["none", "off", "minimal", "xlow", "low", "medium", "high", "xhigh", "max"];
 
+const MODEL_FAMILY_ORDER = [
+  "gemini",
+  "claude",
+  "gpt",
+  "o",
+  "codex",
+  "deepseek",
+  "qwen",
+  "glm",
+  "grok",
+  "kimi",
+  "minimax",
+  "mimo",
+  "hy",
+];
+
+const MODEL_TIER_PRIORITY = {
+  ultra: -3,
+  max: -2,
+  pro: -1,
+  hydrogen: 1,
+  neon: 2,
+  carbon: 3,
+  argon: 4,
+  opus: 1,
+  sonnet: 2,
+  fable: 3,
+  haiku: 4,
+  plus: 4,
+  flash: 5,
+  mini: 6,
+  lite: 7,
+};
+
+const MODEL_MODIFIER_RE = /(?:^|[-.\[])(sonar|tiered|thinking|preview|decision|fast|web|contributor|free)(?:$|[-.\]])/g;
+
+function parseModelSortKey(rawName) {
+  const lower = String(rawName || "").toLowerCase();
+  let family = "";
+  const knownMatch = lower.match(
+    /^(gemini|claude|gpt|codex|deepseek|qwen|glm|grok|kimi|minimax|mimo|hy|muse-spark|longcat|step|jev|beam|iceman)(?=$|[-.\d])/
+  );
+  if (knownMatch) {
+    family = knownMatch[1];
+  } else if (/^o\d+/.test(lower)) {
+    family = "o";
+  } else {
+    family = lower.match(/^([a-z]+)/)?.[1] || lower;
+  }
+
+  const familyIdx = MODEL_FAMILY_ORDER.indexOf(family);
+  const familyRank = familyIdx >= 0 ? familyIdx : MODEL_FAMILY_ORDER.length;
+
+  const rest = lower.startsWith(family) ? lower.slice(family.length) : lower;
+  const verMatch = rest.match(/(?:^|[-_a-z])(\d+)(?:[.\-](\d{1,3}))?(?=$|[-_a-z\[])/);
+  const major = verMatch ? Number(verMatch[1]) : -1;
+  const minor = verMatch && verMatch[2] !== undefined ? Number(verMatch[2]) : verMatch ? 0 : -1;
+
+  let tierRank = 0;
+  for (const token of lower.split(/[-.\[\]]+/)) {
+    const p = MODEL_TIER_PRIORITY[token];
+    if (p !== undefined && (tierRank === 0 || p < tierRank)) tierRank = p;
+  }
+
+  const modifierCount = (lower.match(MODEL_MODIFIER_RE) || []).length;
+
+  return { family, familyRank, major, minor, tierRank, modifierCount };
+}
+
+function compareModelNames(a, b) {
+  const ka = parseModelSortKey(a);
+  const kb = parseModelSortKey(b);
+  if (ka.familyRank !== kb.familyRank) return ka.familyRank - kb.familyRank;
+  if (ka.family !== kb.family) return ka.family.localeCompare(kb.family);
+  if (ka.major !== kb.major) return kb.major - ka.major;
+  if (ka.minor !== kb.minor) return kb.minor - ka.minor;
+  if (ka.tierRank !== kb.tierRank) return ka.tierRank - kb.tierRank;
+  if (ka.modifierCount !== kb.modifierCount) return ka.modifierCount - kb.modifierCount;
+  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+}
+
 function getJcodeBinaryMtimeMs() {
   try {
     return fs.statSync(JCODE_BIN).mtimeMs || 0;
@@ -562,7 +643,8 @@ function loadCatalog() {
         }
       }
 
-      for (const [base, info] of groups.entries()) {
+      const sortedGroups = [...groups.entries()].sort(([a], [b]) => compareModelNames(a, b));
+      for (const [base, info] of sortedGroups) {
         let defaultRaw = info.standalone;
         if (info.variants.size > 0) {
           for (const eff of PREFERRED_EFFORT_ORDER) {
@@ -600,7 +682,8 @@ function loadCatalog() {
         }
       }
     } else {
-      for (const raw of models) {
+      const sortedModels = [...models].sort(compareModelNames);
+      for (const raw of sortedModels) {
         const exposedId = `${prefix}/${raw}`;
         const target = `${prefix}:${raw}`;
         exposedList.push({ id: exposedId, name: `${raw} (${providerName})`, providerPrefix: prefix, jcodeTarget: target });

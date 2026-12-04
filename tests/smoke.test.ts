@@ -159,6 +159,21 @@ describe("jcode-t3-acp CLI", () => {
       });
 
       assert.ok(sessionResp, "expected session/new response");
+      const modelsBlock = (sessionResp.result as { models?: { availableModels?: Array<{ modelId: string; name: string }> } })?.models;
+      const availableModels = modelsBlock?.availableModels || [];
+      assert.ok(availableModels.length > 0, "expected availableModels");
+      const modelIds = availableModels.map((m) => m.modelId);
+      const firstIndex = (prefix: string) => modelIds.findIndex((id) => id.startsWith(prefix));
+      const agIdx = firstIndex("antigravity/");
+      const oaIdx = firstIndex("openai/");
+      const cpIdx = firstIndex("copilot/");
+      if (agIdx >= 0 && oaIdx >= 0) assert.ok(agIdx < oaIdx, "expected antigravity before openai");
+      if (oaIdx >= 0 && cpIdx >= 0) assert.ok(oaIdx < cpIdx, "expected openai before copilot");
+      const g4Idx = modelIds.indexOf("antigravity/gemini-4-hydrogen");
+      const g3Idx = modelIds.indexOf("antigravity/gemini-3-flash");
+      const g25Idx = modelIds.indexOf("antigravity/gemini-2.5-flash");
+      if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
+      if (g3Idx >= 0 && g25Idx >= 0) assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
       const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
       const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
       assert.ok(effortOpt, "expected reasoning_effort configOption");
