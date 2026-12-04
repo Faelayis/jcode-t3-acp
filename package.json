@@ -20,7 +20,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/smoke.test.ts",
     "test:bun": "bun test tests/smoke.test.ts",
-    "prepare": "npm run build"
+    "prepublishOnly": "npm run build"
   },
   "keywords": [
     "jcode",
