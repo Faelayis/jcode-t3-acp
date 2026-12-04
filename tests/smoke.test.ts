@@ -237,6 +237,7 @@ describe("jcode-t3-acp CLI", () => {
       }
       assert.match(statusText, /Effort:\s+Medium/);
       assert.match(statusText, /4 project/);
+      assert.match(statusText, /Fallback:/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -474,6 +474,16 @@ const PROVIDER_PREFIX_MAP = {
 };
 const PROVIDER_ORDER = ["Antigravity", "OpenAI", "Copilot", "OpenCode Go", "Anthropic", "Gemini", "OpenRouter"];
 const PREFIX_PROVIDER_MAP = Object.fromEntries(Object.entries(PROVIDER_PREFIX_MAP).map(([provider, prefix]) => [prefix, provider]));
+function getProviderPrefix(providerName) {
+    const mapped = PROVIDER_PREFIX_MAP[providerName];
+    if (mapped)
+        return mapped;
+    return String(providerName || "")
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+}
 const EXCLUDED_PATTERNS = [/^tab_/, /-image$/];
 const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max)$/;
 const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh", "max", "minimal", "xlow", "none", "off"];
@@ -620,12 +630,16 @@ function loadCatalog(options = {}) {
     }
     // Group available routes by provider in priority order
     const byProvider = new Map();
+    const providerPrefixes = new Set(Object.values(PROVIDER_PREFIX_MAP));
     for (const r of routes) {
         if (!r || !r.available || !r.model || !r.provider)
             continue;
-        const prefix = PROVIDER_PREFIX_MAP[r.provider];
+        const prefix = getProviderPrefix(r.provider);
         if (!prefix)
             continue;
+        providerPrefixes.add(prefix);
+        if (!PREFIX_PROVIDER_MAP[prefix])
+            PREFIX_PROVIDER_MAP[prefix] = r.provider;
         if (EXCLUDED_PATTERNS.some((re) => re.test(r.model)))
             continue;
         if (!byProvider.has(r.provider))
@@ -637,7 +651,7 @@ function loadCatalog(options = {}) {
         ...[...byProvider.keys()].filter((p) => !PROVIDER_ORDER.includes(p)),
     ];
     for (const providerName of orderedProviders) {
-        const prefix = PROVIDER_PREFIX_MAP[providerName];
+        const prefix = getProviderPrefix(providerName);
         const models = byProvider.get(providerName) || [];
         if (providerName === "Antigravity") {
             // Collapse -low/-medium/-high/-xhigh variants into one base model controlled via reasoning_effort
@@ -718,7 +732,7 @@ function loadCatalog(options = {}) {
             }
         }
     }
-    return { exposedList, idToTarget, rawToExposed, variantsByExposedId };
+    return { exposedList, idToTarget, rawToExposed, variantsByExposedId, providerPrefixes };
 }
 let catalog = loadCatalog();
 let lastRequestedExposedId = null;
@@ -749,27 +763,19 @@ const knownCommands = new Set([
 let sessionAgAccount = readActiveAgAccount();
 function getDefaultFallbackTargets() {
     const nonAg = catalog.exposedList.filter((e) => e.providerPrefix !== "antigravity");
-    const preferredByPrefix = {
-        openai: [/^openai\/gpt-5\.4$/, /^openai\/gpt-5/, /^(?!.*auto-review)/],
-        copilot: [/claude-sonnet/, /gpt-5/, /.*/],
-        "opencode-go": [/.*/],
-        claude: [/sonnet/, /.*/],
-        gemini: [/pro/, /.*/],
-        openrouter: [/.*/],
-    };
+    const seenProviders = [];
+    for (const entry of nonAg) {
+        if (!seenProviders.includes(entry.providerPrefix)) {
+            seenProviders.push(entry.providerPrefix);
+        }
+    }
     const picked = [];
-    for (const pref of ["openai", "copilot", "opencode-go", "claude", "gemini", "openrouter"]) {
+    for (const pref of seenProviders) {
         const pool = nonAg.filter((e) => e.providerPrefix === pref);
         if (pool.length === 0)
             continue;
-        const patterns = preferredByPrefix[pref] || [/.*/];
-        let match = null;
-        for (const re of patterns) {
-            match = pool.find((e) => re.test(e.id));
-            if (match)
-                break;
-        }
-        picked.push((match || pool[0]).id);
+        const primary = pool.find((e) => !/(?:^|[-_/])(auto-review|review|embed|embedding)(?:$|[-_/])/i.test(e.id));
+        picked.push((primary || pool[0]).id);
     }
     return picked;
 }
@@ -837,7 +843,8 @@ function getActiveAntigravityModelGroup() {
     if (getCurrentProviderPrefix() !== "antigravity")
         return null;
     const id = (lastRequestedExposedId || currentExposedModelId || "").toLowerCase();
-    if (id.includes("claude") || id.includes("gpt"))
+    const slug = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id.includes(":") ? id.slice(id.indexOf(":") + 1) : id;
+    if (slug && slug !== "default" && !slug.startsWith("gemini"))
         return "3p";
     return "gemini";
 }
@@ -972,7 +979,7 @@ function resolveTarget(requestedValue, effort = currentEffort) {
         const idx = requestedValue.indexOf("/");
         const prefix = requestedValue.slice(0, idx);
         const rest = requestedValue.slice(idx + 1);
-        if (Object.values(PROVIDER_PREFIX_MAP).includes(prefix)) {
+        if (catalog.providerPrefixes?.has(prefix) || Object.values(PROVIDER_PREFIX_MAP).includes(prefix)) {
             lastRequestedExposedId = requestedValue;
             return `${prefix}:${rest}`;
         }
