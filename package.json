@@ -1,0 +1,38 @@
+{
+  "name": "jcode-t3-acp",
+  "version": "1.0.0",
+  "description": "ACP wrapper, T3 Code MCP bridge, and Antigravity account switcher CLI for J-Code (works on Node & Bun)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "jcode-t3-acp": "./dist/cli.js",
+    "jcode-t3-mcp-bridge": "./dist/mcp-bridge.js",
+    "jcode-switch-ag": "./dist/switch-ag.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/smoke.test.ts",
+    "test:bun": "bun test tests/smoke.test.ts",
+    "prepare": "npm run build"
+  },
+  "keywords": [
+    "jcode",
+    "t3code",
+    "acp",
+    "mcp",
+    "antigravity",
+    "cli"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "latest",
+    "typescript": "latest"
+  }
+}
