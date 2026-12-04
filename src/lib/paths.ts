@@ -31,3 +31,21 @@ export const AGY_BIN =
     "/usr/local/bin/agy",
     "agy",
   ]);
+
+export function resolvePreferredRuntime(): string {
+  const isWin = process.platform === "win32";
+  const exe = isWin ? "bun.exe" : "bun";
+  const candidates = [
+    process.env.BUN_BIN,
+    path.join(HOME_DIR, ".bun", "bin", exe),
+    ...(isWin ? [] : ["/usr/local/bin/bun", "/usr/bin/bun"]),
+    ...(process.env.PATH || "")
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((dir) => path.join(dir, exe)),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return process.execPath;
+}

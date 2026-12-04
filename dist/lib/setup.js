@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { JCODE_BIN, JCODE_DIR, T3_DIR } from "./paths.js";
+import { JCODE_BIN, JCODE_DIR, T3_DIR, resolvePreferredRuntime } from "./paths.js";
 function distScript(name) {
     return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", name);
 }
@@ -12,7 +12,7 @@ function writeJsonAtomic(filePath, data) {
     fs.renameSync(tmp, filePath);
 }
 export function runSetup() {
-    const runtimeBin = process.execPath;
+    const runtimeBin = resolvePreferredRuntime();
     const acpEntry = distScript("cli.js");
     const bridgeEntry = distScript("mcp-bridge.js");
     // 1. Wire T3 Code providerInstances.jcode
@@ -67,6 +67,7 @@ export function runDoctor() {
     const cachePath = path.join(T3_DIR, "caches", "jcode.json");
     const checks = [
         ["Runtime", `${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`} (${process.execPath})`],
+        ["Preferred Runtime", resolvePreferredRuntime()],
         ["JCODE_BIN", `${JCODE_BIN} (${fs.existsSync(JCODE_BIN) ? "found" : "on PATH / check"})`],
         ["T3_DIR", `${T3_DIR} (${fs.existsSync(T3_DIR) ? "exists" : "missing"})`],
         ["T3 settings.json", fs.existsSync(t3SettingsPath) ? "exists" : "missing"],
