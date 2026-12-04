@@ -8,7 +8,6 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { querySqliteReadonly } from "./lib/sqlite.js";
 const HOME_DIR = os.homedir();
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(HOME_DIR, "AppData", "Local");
 const APPDATA = process.env.APPDATA || path.join(HOME_DIR, "AppData", "Roaming");
@@ -188,32 +187,28 @@ function readActiveAgAccount() {
         return { email: "", alias: "unknown" };
     }
 }
-function getT3RegisteredProjectRoots() {
-    const roots = [];
-    const dbPath = path.join(T3_DIR, "userdata", "statev2.sqlite");
-    const rows = querySqliteReadonly(dbPath, "SELECT DISTINCT workspace_root FROM projection_projects WHERE workspace_root IS NOT NULL");
-    for (const row of rows) {
-        const cwd = typeof row?.workspace_root === "string" ? row.workspace_root.trim() : "";
-        if (!cwd || cwd === HOME_DIR || cwd.includes(".t3"))
-            continue;
-        roots.push(path.join(cwd, ".jcode", "skills"), path.join(cwd, ".agents", "skills"), path.join(cwd, ".claude", "skills"), path.join(cwd, ".codex", "skills"), path.join(cwd, ".gemini", "skills"));
-    }
-    return roots;
+const PROJECT_SKILL_SUBDIRS = [
+    [".jcode", "skills"],
+    [".agents", "skills"],
+    [".claude", "skills"],
+    [".claude", "commands"],
+    [".codex", "skills"],
+    [".gemini", "skills"],
+    [".cursor", "skills"],
+    [".opencode", "skills"],
+];
+function getProjectSkillRoots(cwd) {
+    if (typeof cwd !== "string" || !cwd)
+        return [];
+    return PROJECT_SKILL_SUBDIRS.map((parts) => path.join(cwd, ...parts));
 }
 function getSkillSearchRoots(sessionCwd = currentSessionCwd) {
-    const projectRoots = typeof sessionCwd === "string" && sessionCwd
-        ? [
-            path.join(sessionCwd, ".jcode", "skills"),
-            path.join(sessionCwd, ".agents", "skills"),
-            path.join(sessionCwd, ".claude", "skills"),
-            path.join(sessionCwd, ".codex", "skills"),
-            path.join(sessionCwd, ".gemini", "skills"),
-        ]
-        : [];
+    const projectRoots = getProjectSkillRoots(sessionCwd);
     const globalRoots = [
         path.join(JCODE_DIR, "skills"),
         path.join(HOME_DIR, ".agents", "skills"),
         path.join(HOME_DIR, ".claude", "skills"),
+        path.join(HOME_DIR, ".claude", "commands"),
         ...(process.platform === "win32"
             ? [path.join(APPDATA, "skillshare", "skills")]
             : [
@@ -221,8 +216,7 @@ function getSkillSearchRoots(sessionCwd = currentSessionCwd) {
                 path.join(HOME_DIR, ".local", "share", "skillshare", "skills"),
             ]),
     ];
-    const registeredProjectRoots = getT3RegisteredProjectRoots();
-    return Array.from(new Set([...projectRoots, ...globalRoots, ...registeredProjectRoots]));
+    return Array.from(new Set([...projectRoots, ...globalRoots]));
 }
 function readConfiguredJcodeMcpNames() {
     try {
@@ -280,8 +274,13 @@ function discoverSkillsInRoots(roots) {
     for (const root of roots) {
         if (!fs.existsSync(root))
             continue;
+        const isCommandsDir = path.basename(root).toLowerCase() === "commands";
         try {
             for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+                if (isCommandsDir && entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+                    addSkillFile(path.join(root, entry.name), entry.name.replace(/\.md$/i, ""));
+                    continue;
+                }
                 if (!entry.isDirectory() && !entry.isSymbolicLink())
                     continue;
                 const directFile = path.join(root, entry.name, "SKILL.md");
@@ -293,6 +292,10 @@ function discoverSkillsInRoots(roots) {
                 try {
                     const groupDir = path.join(root, entry.name);
                     for (const sub of fs.readdirSync(groupDir, { withFileTypes: true })) {
+                        if (isCommandsDir && sub.isFile() && sub.name.toLowerCase().endsWith(".md")) {
+                            addSkillFile(path.join(groupDir, sub.name), sub.name.replace(/\.md$/i, ""));
+                            continue;
+                        }
                         if (!sub.isDirectory() && !sub.isSymbolicLink())
                             continue;
                         addSkillFile(path.join(groupDir, sub.name, "SKILL.md"), sub.name);
@@ -311,11 +314,20 @@ function findSkillFilePath(skillName, sessionCwd = currentSessionCwd) {
     for (const root of roots) {
         if (!fs.existsSync(root))
             continue;
+        const isCommandsDir = path.basename(root).toLowerCase() === "commands";
         const direct = path.join(root, skillName, "SKILL.md");
         if (fs.existsSync(direct))
             return direct;
+        if (isCommandsDir) {
+            const directMd = path.join(root, `${skillName}.md`);
+            if (fs.existsSync(directMd))
+                return directMd;
+        }
         try {
             for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+                if (isCommandsDir && entry.isFile() && entry.name.toLowerCase() === `${target}.md`) {
+                    return path.join(root, entry.name);
+                }
                 if (!entry.isDirectory() && !entry.isSymbolicLink())
                     continue;
                 if (entry.name.toLowerCase() === target) {
@@ -327,6 +339,11 @@ function findSkillFilePath(skillName, sessionCwd = currentSessionCwd) {
                 const nested = path.join(root, entry.name, skillName, "SKILL.md");
                 if (fs.existsSync(nested))
                     return nested;
+                if (isCommandsDir) {
+                    const nestedMd = path.join(root, entry.name, `${skillName}.md`);
+                    if (fs.existsSync(nestedMd))
+                        return nestedMd;
+                }
             }
         }
         catch { }
@@ -360,8 +377,32 @@ const BUILTIN_SLASH_COMMANDS = new Set([
     "login",
     "logout",
     "reload",
+    "provider",
+    "skills",
 ]);
 const EXTRA_SLASH_COMMANDS = [
+    {
+        name: "status",
+        description: "Show active J-Code session status, model, effort, account, and skills count (0 tokens)",
+    },
+    {
+        name: "help",
+        description: "Show available J-Code slash commands and $skill usage (0 tokens)",
+    },
+    {
+        name: "reload",
+        description: "Rescan project and global skills and refresh commands in T3 Code (0 tokens)",
+    },
+    {
+        name: "skills",
+        description: "List discovered project and global skills for the active workspace (0 tokens)",
+        input: { hint: "[project | all | <filter>]" },
+    },
+    {
+        name: "provider",
+        description: "Show active or available J-Code providers (0 tokens)",
+        input: { hint: "[current | list]" },
+    },
     {
         name: "swarm",
         description: "Check jcode swarm status or parallelize work across swarm workers",
@@ -428,8 +469,9 @@ const PROVIDER_PREFIX_MAP = {
 };
 const PROVIDER_ORDER = ["Antigravity", "OpenAI", "Copilot", "OpenCode Go", "Anthropic", "Gemini", "OpenRouter"];
 const EXCLUDED_PATTERNS = [/^tab_/, /-image$/];
-const EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh)$/;
-const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh"];
+const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max)$/;
+const PREFERRED_EFFORT_ORDER = ["medium", "high", "low", "xhigh", "max", "minimal", "xlow", "none", "off"];
+const EFFORT_SORT_ORDER = ["none", "off", "minimal", "xlow", "low", "medium", "high", "xhigh", "max"];
 function getJcodeBinaryMtimeMs() {
     try {
         return fs.statSync(JCODE_BIN).mtimeMs || 0;
@@ -604,6 +646,11 @@ const knownCommands = new Set([
     "fallback",
     "tokens",
     "close",
+    "status",
+    "help",
+    "reload",
+    "skills",
+    "provider",
     "swarm",
     "compact",
     "memory",
@@ -871,6 +918,39 @@ const REASONING_OPTION_IDS = new Set([
     "thinking_level",
     "thought_level",
 ]);
+// Only shorthand aliases that cannot be derived by standard Title Case
+const LABEL_ABBREV_MAP = {
+    xlow: "Extra Low",
+    xhigh: "Extra High",
+    med: "Medium",
+};
+function toTitleCaseLabel(raw) {
+    const text = String(raw || "").trim();
+    if (!text)
+        return "";
+    const lower = text.toLowerCase();
+    if (LABEL_ABBREV_MAP[lower])
+        return LABEL_ABBREV_MAP[lower];
+    return text
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .split(/[-_\s]+/)
+        .filter(Boolean)
+        .map((word) => {
+        const lw = word.toLowerCase();
+        if (LABEL_ABBREV_MAP[lw])
+            return LABEL_ABBREV_MAP[lw];
+        if (word.length > 1 && word === word.toUpperCase())
+            return word;
+        return lw.charAt(0).toUpperCase() + lw.slice(1);
+    })
+        .join(" ");
+}
+function formatEffortLabel(value, fallbackName) {
+    const key = String(value || "").trim().toLowerCase();
+    if (LABEL_ABBREV_MAP[key])
+        return LABEL_ABBREV_MAP[key];
+    return toTitleCaseLabel(fallbackName || value);
+}
 function loadT3ModelReasoningMap() {
     const map = new Map(); // normalized slug -> { supports: boolean, levels: [{ value, label }], defaultValue: string }
     const cachesDir = path.join(T3_DIR, "caches");
@@ -894,7 +974,7 @@ function loadT3ModelReasoningMap() {
                 if (rOpt && Array.isArray(rOpt.options) && rOpt.options.length > 0) {
                     const levels = rOpt.options
                         .filter((o) => o && typeof o.id === "string" && o.id)
-                        .map((o) => ({ value: o.id, label: typeof o.label === "string" && o.label ? o.label : o.id }));
+                        .map((o) => ({ value: o.id, label: formatEffortLabel(o.id, o.label) }));
                     const defOpt = rOpt.options.find((o) => o && o.isDefault)?.id || rOpt.currentValue || levels[0]?.value || "";
                     if (levels.length > 0) {
                         map.set(slug, { supports: true, levels, defaultValue: defOpt });
@@ -917,18 +997,18 @@ function buildModelReasoningMeta(entry) {
     // 1. Exact effort variants discovered from `jcode model list --json`
     const vMap = catalog.variantsByExposedId.get(exposedId);
     if (vMap && vMap.size > 0) {
-        const order = ["low", "medium", "high", "xhigh"];
         const keys = [...vMap.keys()].sort((a, b) => {
-            const ia = order.indexOf(a);
-            const ib = order.indexOf(b);
+            const ia = EFFORT_SORT_ORDER.indexOf(a);
+            const ib = EFFORT_SORT_ORDER.indexOf(b);
+            if (ia === -1 && ib === -1)
+                return a.localeCompare(b);
             return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
         });
-        const labelMap = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High" };
         const defaultVal = PREFERRED_EFFORT_ORDER.find((e) => vMap.has(e)) || keys[0];
         return {
             supportsReasoningEffort: true,
             reasoningEffort: defaultVal,
-            reasoningEfforts: keys.map((k) => ({ value: k, label: labelMap[k] || k })),
+            reasoningEfforts: keys.map((k) => ({ value: k, label: formatEffortLabel(k) })),
         };
     }
     // 2. Real model capabilities from T3 Code's own provider caches (~/.t3/caches/*.json)
@@ -969,20 +1049,46 @@ function rewriteConfigOptions(configOptions) {
     return configOptions.map((opt) => {
         if (!opt)
             return opt;
-        if (opt.id === "reasoning_effort") {
+        const isReasoningOption = opt.id === "reasoning_effort" ||
+            opt.category === "thought_level" ||
+            REASONING_OPTION_IDS.has(opt.id);
+        if (isReasoningOption) {
             if (typeof opt.currentValue === "string" && opt.currentValue) {
                 currentEffort = opt.currentValue.toLowerCase();
             }
             if (Array.isArray(opt.options) && opt.options.length > 0) {
-                const labelMap = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High" };
-                advertisedJcodeEffortOptions = opt.options
+                const formattedOptions = opt.options.map((o) => {
+                    if (!o || typeof o !== "object")
+                        return o;
+                    const label = formatEffortLabel(o.value, o.name);
+                    return { ...o, name: label };
+                });
+                advertisedJcodeEffortOptions = formattedOptions
                     .filter((o) => o && typeof o.value === "string" && o.value)
-                    .map((o) => ({ value: o.value, label: labelMap[o.value] || o.name || o.value }));
+                    .map((o) => ({ value: o.value, label: o.name || formatEffortLabel(o.value) }));
+                return {
+                    ...opt,
+                    name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
+                    options: formattedOptions,
+                };
+            }
+            return {
+                ...opt,
+                ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
+            };
+        }
+        if (opt.id !== "model") {
+            if (Array.isArray(opt.options) && opt.options.length > 0) {
+                return {
+                    ...opt,
+                    ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
+                    options: opt.options.map((o) => o && typeof o === "object"
+                        ? { ...o, name: toTitleCaseLabel(o.name || o.value) }
+                        : o),
+                };
             }
             return opt;
         }
-        if (opt.id !== "model")
-            return opt;
         const mappedCurrent = mapRawToExposed(opt.currentValue);
         if (mappedCurrent)
             currentExposedModelId = mappedCurrent;
@@ -1105,6 +1211,67 @@ function transformInbound(msg) {
     }
     return msg;
 }
+let lastRawAvailableCommands = [];
+function buildNormalizedAvailableCommands(rawCommands, sessionCwd = currentSessionCwd) {
+    const existing = Array.isArray(rawCommands) ? rawCommands : [];
+    const normalized = existing.map((c) => {
+        if (!c || typeof c.name !== "string" || !c.name)
+            return c;
+        const bare = c.name.startsWith("$") ? c.name.slice(1) : c.name;
+        knownCommands.add(bare);
+        knownCommands.add(bare.toLowerCase());
+        if (!BUILTIN_SLASH_COMMANDS.has(bare.toLowerCase())) {
+            const skillPath = findSkillFilePath(bare, sessionCwd);
+            const baseDesc = typeof c.description === "string" ? c.description.trim() : "";
+            const desc = skillPath
+                ? (baseDesc ? `${baseDesc} (${skillPath})` : skillPath)
+                : baseDesc;
+            return { ...c, name: `$${bare}`, ...(desc ? { description: desc } : {}) };
+        }
+        return { ...c, name: bare };
+    });
+    const existingNames = new Set(normalized.map((c) => c && c.name && c.name.toLowerCase()).filter(Boolean));
+    for (const discovered of discoverSkillsInRoots(getSkillSearchRoots(sessionCwd))) {
+        const dollarName = `$${discovered.name}`;
+        if (existingNames.has(dollarName.toLowerCase()) || existingNames.has(discovered.name.toLowerCase())) {
+            continue;
+        }
+        knownCommands.add(discovered.name);
+        knownCommands.add(discovered.name.toLowerCase());
+        existingNames.add(dollarName.toLowerCase());
+        const desc = discovered.description
+            ? `${discovered.description} (${discovered.path})`
+            : discovered.path;
+        normalized.push({
+            name: dollarName,
+            description: desc,
+            input: { hint: "request for this skill (optional)" },
+        });
+    }
+    const injected = [];
+    for (const cmd of [AG_COMMAND, USAGE_COMMAND, FALLBACK_COMMAND, ...EXTRA_SLASH_COMMANDS]) {
+        if (!existingNames.has(cmd.name.toLowerCase()))
+            injected.push(cmd);
+    }
+    return [...injected, ...normalized];
+}
+function emitAvailableCommandsUpdate(sessionId, sessionCwd = currentSessionCwd) {
+    if (!sessionId)
+        return [];
+    const availableCommands = buildNormalizedAvailableCommands(lastRawAvailableCommands, sessionCwd);
+    process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+            sessionId,
+            update: {
+                sessionUpdate: "available_commands_update",
+                availableCommands,
+            },
+        },
+    }) + "\n");
+    return availableCommands;
+}
 function transformOutbound(msg) {
     if (!msg || typeof msg !== "object")
         return msg;
@@ -1153,53 +1320,15 @@ function transformOutbound(msg) {
             Array.isArray(msg.params.update.availableCommands)) {
             const sessionCwd = (typeof msg.params.sessionId === "string" && sessionCwdBySessionId.get(msg.params.sessionId)) ||
                 currentSessionCwd;
-            const existing = msg.params.update.availableCommands;
-            const normalized = existing.map((c) => {
-                if (!c || typeof c.name !== "string" || !c.name)
-                    return c;
-                const bare = c.name.startsWith("$") ? c.name.slice(1) : c.name;
-                knownCommands.add(bare);
-                knownCommands.add(bare.toLowerCase());
-                if (!BUILTIN_SLASH_COMMANDS.has(bare.toLowerCase())) {
-                    const skillPath = findSkillFilePath(bare, sessionCwd);
-                    const baseDesc = typeof c.description === "string" ? c.description.trim() : "";
-                    const desc = skillPath
-                        ? (baseDesc ? `${baseDesc} (${skillPath})` : skillPath)
-                        : baseDesc;
-                    return { ...c, name: `$${bare}`, ...(desc ? { description: desc } : {}) };
-                }
-                return { ...c, name: bare };
-            });
-            const existingNames = new Set(normalized.map((c) => c && c.name && c.name.toLowerCase()).filter(Boolean));
-            for (const discovered of discoverSkillsInRoots(getSkillSearchRoots(sessionCwd))) {
-                const dollarName = `$${discovered.name}`;
-                if (existingNames.has(dollarName.toLowerCase()) || existingNames.has(discovered.name.toLowerCase())) {
-                    continue;
-                }
-                knownCommands.add(discovered.name);
-                knownCommands.add(discovered.name.toLowerCase());
-                existingNames.add(dollarName.toLowerCase());
-                const desc = discovered.description
-                    ? `${discovered.description} (${discovered.path})`
-                    : discovered.path;
-                normalized.push({
-                    name: dollarName,
-                    description: desc,
-                    input: { hint: "request for this skill (optional)" },
-                });
-            }
-            const injected = [];
-            for (const cmd of [AG_COMMAND, USAGE_COMMAND, FALLBACK_COMMAND, ...EXTRA_SLASH_COMMANDS]) {
-                if (!existingNames.has(cmd.name.toLowerCase()))
-                    injected.push(cmd);
-            }
+            lastRawAvailableCommands = msg.params.update.availableCommands;
+            const availableCommands = buildNormalizedAvailableCommands(lastRawAvailableCommands, sessionCwd);
             return {
                 ...msg,
                 params: {
                     ...msg.params,
                     update: {
                         ...msg.params.update,
-                        availableCommands: [...injected, ...normalized],
+                        availableCommands,
                     },
                 },
             };
@@ -1334,10 +1463,30 @@ function handleLocalSlashCommand(msg) {
     const isVersion = text === "/version" || text.startsWith("/version ");
     const isTokens = text === "/tokens" || text.startsWith("/tokens ");
     const isClose = text === "/close" || text.startsWith("/close ");
-    if (!isAg && !isUsage && !isFallback && !isAuth && !isDoctor && !isMcp && !isVersion && !isTokens && !isClose)
+    const isStatus = text === "/status" || text.startsWith("/status ");
+    const isHelp = text === "/help" || text.startsWith("/help ");
+    const isReload = text === "/reload" || text.startsWith("/reload ");
+    const isSkills = text === "/skills" || text.startsWith("/skills ");
+    const isProvider = text === "/provider" || text.startsWith("/provider ");
+    if (!isAg &&
+        !isUsage &&
+        !isFallback &&
+        !isAuth &&
+        !isDoctor &&
+        !isMcp &&
+        !isVersion &&
+        !isTokens &&
+        !isClose &&
+        !isStatus &&
+        !isHelp &&
+        !isReload &&
+        !isSkills &&
+        !isProvider) {
         return false;
+    }
+    const sessionId = msg.params.sessionId;
+    const sessionCwd = (typeof sessionId === "string" && sessionCwdBySessionId.get(sessionId)) || currentSessionCwd;
     if (isClose) {
-        const sessionId = msg.params.sessionId;
         emitChatChunk(sessionId, "Closed J-Code session process (RAM freed). Send any message later to resume this chat seamlessly.");
         process.stdout.write(JSON.stringify({
             jsonrpc: "2.0",
@@ -1361,7 +1510,98 @@ function handleLocalSlashCommand(msg) {
     }
     let output = "";
     let header = "";
-    if (isTokens) {
+    if (isStatus) {
+        const activeAg = readActiveAgAccount();
+        const fallbackCfg = readFallbackConfig();
+        const tokensCfg = readTokensConfig();
+        const projectSkills = discoverSkillsInRoots(getProjectSkillRoots(sessionCwd));
+        const totalSkills = discoverSkillsInRoots(getSkillSearchRoots(sessionCwd));
+        output = [
+            `Model:        ${lastRequestedExposedId || currentExposedModelId}`,
+            `Effort:       ${formatEffortLabel(currentEffort)} (${currentEffort})`,
+            `Antigravity:  ${activeAg.alias}${activeAg.email ? ` (${activeAg.email})` : ""}`,
+            `Fallback:     ${fallbackCfg.enabled ? `ON (${fallbackCfg.targets.join(" → ")})` : "OFF"}`,
+            `Token Footer: ${tokensCfg.footer ? "ON" : "OFF"}`,
+            `Workspace:    ${sessionCwd || "(none)"}`,
+            `Skills:       ${projectSkills.length} project · ${totalSkills.length} total discovered`,
+        ].join("\n");
+    }
+    else if (isHelp) {
+        const allSlash = [AG_COMMAND, USAGE_COMMAND, FALLBACK_COMMAND, ...EXTRA_SLASH_COMMANDS];
+        const lines = [
+            "J-Code Slash Commands (/):",
+            ...allSlash.map((c) => `  /${c.name.padEnd(10)} ${c.description}`),
+            "  /model      Switch or show session model (jcode ACP)",
+            "  /models     List available models (jcode ACP)",
+            "  /effort     Set or show reasoning effort (jcode ACP)",
+            "",
+            "Skills ($):",
+            "  $<name> [request]   Load and run a project or global skill",
+            "  /skills [project]   List discovered skills for this workspace",
+            "  /reload             Rescan skills & refresh commands in T3 Code",
+        ];
+        output = lines.join("\n");
+    }
+    else if (isReload) {
+        const refreshed = emitAvailableCommandsUpdate(sessionId, sessionCwd);
+        const skillCount = refreshed.filter((c) => typeof c?.name === "string" && c.name.startsWith("$")).length;
+        const slashCount = refreshed.length - skillCount;
+        const projectSkills = discoverSkillsInRoots(getProjectSkillRoots(sessionCwd));
+        output = [
+            `Reloaded J-Code commands and skills for: ${sessionCwd || "(no workspace)"}`,
+            `Slash commands: ${slashCount}`,
+            `Skills:         ${skillCount} total (${projectSkills.length} in current workspace)`,
+            ...(projectSkills.length > 0
+                ? ["", "Workspace skills:", ...projectSkills.map((s) => `  $${s.name}  (${s.path})`)]
+                : []),
+        ].join("\n");
+    }
+    else if (isSkills) {
+        const arg = text.slice(7).trim().toLowerCase();
+        const projectSkills = discoverSkillsInRoots(getProjectSkillRoots(sessionCwd));
+        const allSkills = discoverSkillsInRoots(getSkillSearchRoots(sessionCwd));
+        if (arg === "project" || arg === "local") {
+            output =
+                projectSkills.length > 0
+                    ? [`Workspace skills (${projectSkills.length}) in ${sessionCwd}:`, ...projectSkills.map((s) => `  $${s.name}  (${s.path})`)].join("\n")
+                    : `No workspace skills found in ${sessionCwd || "(no workspace)"}.\nChecked: ${PROJECT_SKILL_SUBDIRS.map((p) => p.join("/")).join(", ")}`;
+        }
+        else {
+            const filtered = arg && arg !== "all"
+                ? allSkills.filter((s) => s.name.toLowerCase().includes(arg) || s.description.toLowerCase().includes(arg))
+                : allSkills;
+            const lines = [
+                `Workspace: ${sessionCwd || "(none)"} (${projectSkills.length} project · ${allSkills.length} total)`,
+            ];
+            if (projectSkills.length > 0 && (!arg || arg === "all")) {
+                lines.push("", "Project skills:", ...projectSkills.map((s) => `  $${s.name}  (${s.path})`));
+            }
+            if (arg && arg !== "all") {
+                lines.push("", `Matches for "${arg}" (${filtered.length}):`, ...filtered.map((s) => `  $${s.name}  (${s.path})`));
+            }
+            else {
+                const projSet = new Set(projectSkills.map((s) => s.name.toLowerCase()));
+                const others = allSkills.filter((s) => !projSet.has(s.name.toLowerCase()));
+                lines.push("", `Global skills (${others.length}):`, ...others.map((s) => `  $${s.name}`));
+            }
+            output = lines.join("\n");
+        }
+    }
+    else if (isProvider) {
+        const arg = text.slice(9).trim().toLowerCase();
+        const sub = arg === "list" ? "list" : "current";
+        try {
+            output = execFileSync(JCODE_BIN, ["provider", sub, "--no-update"], {
+                encoding: "utf8",
+                timeout: 15000,
+                stdio: ["ignore", "pipe", "pipe"],
+            }).trim();
+        }
+        catch (err) {
+            output = (err.stdout || err.stderr || err.message || `Failed to run jcode provider ${sub}`).toString().trim();
+        }
+    }
+    else if (isTokens) {
         const arg = text.slice(7).trim().toLowerCase();
         const cfg = readTokensConfig();
         if (!arg || arg === "status") {
@@ -1550,7 +1790,6 @@ function handleLocalSlashCommand(msg) {
         }
         output = parts.join("\n\n");
     }
-    const sessionId = msg.params.sessionId;
     emitChatChunk(sessionId, `${header}\`\`\`\n${output}\n\`\`\``);
     process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",

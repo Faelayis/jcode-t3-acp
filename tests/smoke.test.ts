@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -65,5 +67,131 @@ describe("jcode-t3-acp CLI", () => {
     assert.ok(initResp);
     assert.equal((initResp.result as { serverInfo?: { name?: string } })?.serverInfo?.name, "t3-code");
     assert.ok(pingResp);
+  });
+
+  it("acp wrapper formats effort options in Title Case, discovers project skills/commands, and handles /status & /reload", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-test-"));
+    try {
+      const writeSkill = (rel: string, content: string) => {
+        const full = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, "utf8");
+      };
+      writeSkill(".agents/skills/demo-agent/SKILL.md", "---\nname: demo-agent\ndescription: Demo agent skill\n---\nbody\n");
+      writeSkill(".claude/commands/demo-cmd.md", "---\ndescription: Demo claude command\n---\nbody\n");
+      writeSkill(".cursor/skills/demo-cursor/SKILL.md", "---\nname: demo-cursor\ndescription: Demo cursor skill\n---\nbody\n");
+      writeSkill(".opencode/skills/demo-opencode/SKILL.md", "---\nname: demo-opencode\ndescription: Demo opencode skill\n---\nbody\n");
+
+      const child = spawn(process.execPath, [cliPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
+      });
+
+      let sessionResp: Record<string, unknown> | undefined;
+      let commandsUpdate: Array<{ name: string; description?: string }> | undefined;
+      let statusText = "";
+      let statusDone = false;
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error("ACP wrapper test timed out"));
+        }, 12000);
+
+        let buf = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          buf += chunk.toString();
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.id === 1) {
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "session/new",
+                  params: { cwd: tmpDir, mcpServers: [] },
+                }) + "\n"
+              );
+            } else if (msg.id === 2) {
+              sessionResp = msg;
+              const sid = (msg.result as { sessionId?: string })?.sessionId;
+              if (sid) {
+                child.stdin.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "session/prompt",
+                    params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
+                  }) + "\n"
+                );
+              }
+            } else if (msg.id === 3) {
+              statusDone = true;
+            } else if (msg.method === "session/update") {
+              const upd = (msg.params as { update?: Record<string, unknown> })?.update;
+              if (upd?.sessionUpdate === "available_commands_update") {
+                commandsUpdate = upd.availableCommands as Array<{ name: string; description?: string }>;
+              } else if (upd?.sessionUpdate === "agent_message_chunk") {
+                const text = (upd.content as { text?: string })?.text;
+                if (typeof text === "string") statusText += text;
+              }
+            }
+            if (sessionResp && commandsUpdate && statusDone) {
+              clearTimeout(timer);
+              child.stdin.end();
+              child.kill();
+              resolve();
+            }
+          }
+        });
+
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: 1, clientCapabilities: {} },
+          }) + "\n"
+        );
+      });
+
+      assert.ok(sessionResp, "expected session/new response");
+      const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
+      const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
+      assert.ok(effortOpt, "expected reasoning_effort configOption");
+      assert.equal(effortOpt.name, "Reasoning Effort");
+      const effortOptions = (effortOpt.options as Array<{ value: string; name: string }>) || [];
+      assert.ok(effortOptions.length > 0, "expected at least one effort option");
+      for (const opt of effortOptions) {
+        assert.match(opt.name, /^[A-Z]/, `expected Title Case effort label, got "${opt.name}"`);
+        assert.notEqual(opt.name, opt.name.toLowerCase(), `expected non-lowercase label for "${opt.value}"`);
+        if (opt.value === "xhigh") assert.equal(opt.name, "Extra High");
+        if (opt.value === "xlow") assert.equal(opt.name, "Extra Low");
+      }
+
+      assert.ok(commandsUpdate, "expected available_commands_update");
+      const names = new Set(commandsUpdate.map((c) => c.name));
+      for (const cmd of ["status", "help", "reload", "skills", "provider", "ag", "usage", "fallback"]) {
+        assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
+      }
+      for (const skill of ["$demo-agent", "$demo-cmd", "$demo-cursor", "$demo-opencode"]) {
+        assert.ok(names.has(skill), `expected ${skill} in availableCommands`);
+      }
+      // Ensure skills from other unrelated T3 projects are not leaked into this workspace
+      for (const cmd of commandsUpdate) {
+        if (!cmd.name.startsWith("$") || !cmd.description) continue;
+        assert.ok(
+          !cmd.description.includes("Kalae-Cat") && !cmd.description.includes("intern-cyberpay"),
+          `unexpected cross-project skill leaked: ${cmd.name} (${cmd.description})`
+        );
+      }
+      assert.match(statusText, /Effort:\s+Medium/);
+      assert.match(statusText, /4 project/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
