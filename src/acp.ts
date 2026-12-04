@@ -447,6 +447,19 @@ const PROVIDER_PREFIX_MAP = {
 };
 
 const PROVIDER_ORDER = ["Antigravity", "OpenAI", "Copilot", "OpenCode Go", "Anthropic", "Gemini", "OpenRouter"];
+const PROVIDER_SHORT_LABELS = {
+  Antigravity: "AG",
+  OpenAI: "OAI",
+  Copilot: "Copilot",
+  "OpenCode Go": "OC Go",
+  Anthropic: "Anthropic",
+  Gemini: "Gemini",
+  OpenRouter: "OR",
+};
+
+function getProviderShortLabel(providerName) {
+  return PROVIDER_SHORT_LABELS[providerName] || providerName;
+}
 const PREFIX_PROVIDER_MAP = Object.fromEntries(
   Object.entries(PROVIDER_PREFIX_MAP).map(([provider, prefix]) => [prefix, provider])
 );
@@ -527,7 +540,7 @@ function formatExposedModelName(exposedId) {
   const prefix = str.slice(0, slashIdx);
   const slug = str.slice(slashIdx + 1);
   const providerName = PREFIX_PROVIDER_MAP[prefix] || formatModelDisplayName(prefix);
-  return `${formatModelDisplayName(slug)} (${providerName})`;
+  return `${formatModelDisplayName(slug)} (${getProviderShortLabel(providerName)})`;
 }
 
 function getJcodeBinaryMtimeMs() {
@@ -667,7 +680,7 @@ function loadCatalog(options = {}) {
         const target = `${prefix}:${defaultRaw}`;
         exposedList.push({
           id: exposedId,
-          name: `${formatModelDisplayName(base)} (${providerName})`,
+          name: `${formatModelDisplayName(base)} (${getProviderShortLabel(providerName)})`,
           providerPrefix: prefix,
           jcodeTarget: target,
         });
@@ -700,7 +713,7 @@ function loadCatalog(options = {}) {
         const target = `${prefix}:${raw}`;
         exposedList.push({
           id: exposedId,
-          name: `${formatModelDisplayName(raw)} (${providerName})`,
+          name: `${formatModelDisplayName(raw)} (${getProviderShortLabel(providerName)})`,
           providerPrefix: prefix,
           jcodeTarget: target,
         });

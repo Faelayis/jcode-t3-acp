@@ -200,7 +200,7 @@ describe("jcode-t3-acp CLI", () => {
       if (g3Idx >= 0 && g25Idx >= 0) assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
       const g4Model = availableModels.find((m) => m.modelId === "antigravity/gemini-4-hydrogen");
       if (g4Model) {
-        assert.equal(g4Model.name, "Gemini 4 Hydrogen (Antigravity)");
+        assert.equal(g4Model.name, "Gemini 4 Hydrogen (AG)");
       }
       for (const m of availableModels) {
         assert.match(m.name, /^[A-Z0-9]/, `expected capitalized model display name, got "${m.name}"`);
