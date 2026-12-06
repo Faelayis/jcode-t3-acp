@@ -8,6 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import {
+  findHeaderIgnoreCase,
+  mergeHeadersCaseInsensitive,
+  parseAcpMcpServers,
+} from "./lib/mcp-state.js";
 
 const HOME_DIR = os.homedir();
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(HOME_DIR, "AppData", "Local");
@@ -77,17 +82,71 @@ function writeTokensConfig(cfg) {
   } catch {}
 }
 
+const capturedMcpState = {
+  endpoint: "",
+  authorization: "",
+  toolExposure: "",
+  headers: {},
+  cwd: "",
+  sessionMcpServers: undefined,
+  jcodeExtraMcpServers: undefined,
+};
+
 function syncT3McpBridgeState(extra = {}) {
-  const endpoint = extra.endpoint || process.env.T3_ACP_MCP_ENDPOINT || "";
-  const authorization = extra.authorization || process.env.T3_ACP_MCP_AUTHORIZATION || "";
-  const toolExposure = extra.toolExposure || process.env.T3_ACP_MCP_TOOL_EXPOSURE || "";
-  if (!endpoint) return;
+  if (typeof extra.endpoint === "string" && extra.endpoint) {
+    capturedMcpState.endpoint = extra.endpoint;
+  }
+  if (typeof extra.authorization === "string" && extra.authorization) {
+    capturedMcpState.authorization = extra.authorization;
+  }
+  if (typeof extra.toolExposure === "string" && extra.toolExposure) {
+    capturedMcpState.toolExposure = extra.toolExposure;
+  }
+  if (extra.headers && typeof extra.headers === "object") {
+    capturedMcpState.headers = mergeHeadersCaseInsensitive(capturedMcpState.headers, extra.headers);
+  }
+  if (typeof extra.cwd === "string" && extra.cwd) {
+    capturedMcpState.cwd = extra.cwd;
+  }
+
+  const endpoint = capturedMcpState.endpoint || process.env.T3_ACP_MCP_ENDPOINT || "";
+  const authorization =
+    capturedMcpState.authorization ||
+    findHeaderIgnoreCase(capturedMcpState.headers, "authorization") ||
+    process.env.T3_ACP_MCP_AUTHORIZATION ||
+    "";
+  const toolExposure =
+    capturedMcpState.toolExposure ||
+    findHeaderIgnoreCase(capturedMcpState.headers, "t3-tool-exposure") ||
+    process.env.T3_ACP_MCP_TOOL_EXPOSURE ||
+    "";
+  const envFallbackHeaders = {
+    ...(process.env.T3_ACP_MCP_AUTHORIZATION
+      ? { Authorization: process.env.T3_ACP_MCP_AUTHORIZATION }
+      : {}),
+    ...(process.env.T3_ACP_MCP_TOOL_EXPOSURE
+      ? { "t3-tool-exposure": process.env.T3_ACP_MCP_TOOL_EXPOSURE }
+      : {}),
+  };
+  const headers = mergeHeadersCaseInsensitive(envFallbackHeaders, capturedMcpState.headers);
+  const hasSessionServers =
+    Array.isArray(capturedMcpState.sessionMcpServers) &&
+    capturedMcpState.sessionMcpServers.length > 0;
+
+  if (!endpoint && !hasSessionServers) return;
   try {
     const payload = {
       endpoint,
       authorization,
       ...(toolExposure ? { toolExposure } : {}),
-      ...(extra.cwd ? { cwd: extra.cwd } : {}),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(capturedMcpState.cwd ? { cwd: capturedMcpState.cwd } : {}),
+      ...(Array.isArray(capturedMcpState.sessionMcpServers)
+        ? { sessionMcpServers: capturedMcpState.sessionMcpServers }
+        : {}),
+      ...(Array.isArray(capturedMcpState.jcodeExtraMcpServers)
+        ? { jcodeExtraMcpServers: capturedMcpState.jcodeExtraMcpServers }
+        : {}),
       updatedAt: new Date().toISOString(),
     };
     const tmp = `${T3_MCP_BRIDGE_STATE_PATH}.tmp.${process.pid}`;
@@ -100,37 +159,56 @@ let currentSessionCwd = "";
 const sessionCwdBySessionId = new Map();
 const pendingSessionNewCwdByReqId = new Map();
 
-function captureMcpStateFromSessionParams(params) {
+function captureMcpStateFromSessionParams(params, isSessionNew = false) {
   if (!params || typeof params !== "object") return;
-  const extra = {};
   if (typeof params.cwd === "string" && params.cwd) {
-    extra.cwd = params.cwd;
+    capturedMcpState.cwd = params.cwd;
     currentSessionCwd = params.cwd;
     if (typeof params.sessionId === "string" && params.sessionId) {
       sessionCwdBySessionId.set(params.sessionId, params.cwd);
     }
   }
   if (Array.isArray(params.mcpServers)) {
-    for (const srv of params.mcpServers) {
-      if (!srv || typeof srv !== "object") continue;
-      if (Array.isArray(srv.env)) {
-        for (const item of srv.env) {
-          if (!item || typeof item.name !== "string") continue;
-          if (item.name === "T3_ACP_MCP_ENDPOINT" && item.value) extra.endpoint = item.value;
-          if (item.name === "T3_ACP_MCP_AUTHORIZATION" && item.value) extra.authorization = item.value;
-          if (item.name === "T3_ACP_MCP_TOOL_EXPOSURE" && item.value) extra.toolExposure = item.value;
-        }
-      } else if (srv.env && typeof srv.env === "object") {
-        if (srv.env.T3_ACP_MCP_ENDPOINT) extra.endpoint = srv.env.T3_ACP_MCP_ENDPOINT;
-        if (srv.env.T3_ACP_MCP_AUTHORIZATION) extra.authorization = srv.env.T3_ACP_MCP_AUTHORIZATION;
-        if (srv.env.T3_ACP_MCP_TOOL_EXPOSURE) extra.toolExposure = srv.env.T3_ACP_MCP_TOOL_EXPOSURE;
-      }
-      if (srv.url && (!extra.endpoint || srv.name === "t3-code")) {
-        extra.endpoint = srv.url;
-      }
+    const parsed = parseAcpMcpServers(params.mcpServers);
+    if (parsed.t3Endpoint) {
+      capturedMcpState.endpoint = parsed.t3Endpoint;
+      const envFallback = {
+        ...(process.env.T3_ACP_MCP_AUTHORIZATION
+          ? { Authorization: process.env.T3_ACP_MCP_AUTHORIZATION }
+          : {}),
+        ...(process.env.T3_ACP_MCP_TOOL_EXPOSURE
+          ? { "t3-tool-exposure": process.env.T3_ACP_MCP_TOOL_EXPOSURE }
+          : {}),
+      };
+      capturedMcpState.headers = mergeHeadersCaseInsensitive(envFallback, parsed.t3Headers);
+      capturedMcpState.authorization =
+        parsed.t3Authorization ||
+        findHeaderIgnoreCase(capturedMcpState.headers, "authorization") ||
+        process.env.T3_ACP_MCP_AUTHORIZATION ||
+        "";
+      capturedMcpState.toolExposure =
+        parsed.t3ToolExposure ||
+        findHeaderIgnoreCase(capturedMcpState.headers, "t3-tool-exposure") ||
+        process.env.T3_ACP_MCP_TOOL_EXPOSURE ||
+        "";
+    } else if (Object.keys(parsed.t3Headers).length > 0) {
+      capturedMcpState.headers = mergeHeadersCaseInsensitive(
+        capturedMcpState.headers,
+        parsed.t3Headers
+      );
+      if (parsed.t3Authorization) capturedMcpState.authorization = parsed.t3Authorization;
+      if (parsed.t3ToolExposure) capturedMcpState.toolExposure = parsed.t3ToolExposure;
+    }
+
+    if (parsed.otherServers.length > 0 || isSessionNew) {
+      const configuredMcpNames = readConfiguredJcodeMcpNames();
+      capturedMcpState.sessionMcpServers = parsed.otherServers;
+      capturedMcpState.jcodeExtraMcpServers = parsed.otherServers.filter(
+        (srv) => !configuredMcpNames.has(srv.name.toLowerCase())
+      );
     }
   }
-  syncT3McpBridgeState(extra);
+  syncT3McpBridgeState();
 }
 
 // Capture T3 Code MCP bridge credentials immediately on startup if present in env
@@ -224,15 +302,32 @@ function getSkillSearchRoots(sessionCwd = currentSessionCwd) {
 }
 
 function readConfiguredJcodeMcpNames() {
+  const names = new Set();
+  const addFromRecord = (record) => {
+    if (!record || typeof record !== "object") return;
+    for (const [name, cfg] of Object.entries(record)) {
+      if (cfg && typeof cfg === "object" && (cfg.disabled === true || cfg.enabled === false)) {
+        continue;
+      }
+      const trimmed = name.trim();
+      if (trimmed) names.add(trimmed.toLowerCase());
+    }
+  };
   try {
     const mcpPath = path.join(JCODE_DIR, "mcp.json");
-    if (!fs.existsSync(mcpPath)) return new Set();
-    const parsed = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
-    const servers = parsed && typeof parsed.servers === "object" && parsed.servers ? parsed.servers : {};
-    return new Set(Object.keys(servers).map((k) => k.toLowerCase()));
-  } catch {
-    return new Set();
-  }
+    if (fs.existsSync(mcpPath)) {
+      const parsed = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+      addFromRecord(parsed?.servers);
+    }
+  } catch {}
+  try {
+    const claudePath = path.join(HOME_DIR, ".claude.json");
+    if (fs.existsSync(claudePath)) {
+      const parsed = JSON.parse(fs.readFileSync(claudePath, "utf8"));
+      addFromRecord(parsed?.mcpServers);
+    }
+  } catch {}
+  return names;
 }
 
 function parseSkillFrontmatter(skillFilePath) {
@@ -1236,7 +1331,7 @@ function transformInbound(msg) {
   if (!msg || typeof msg !== "object" || !msg.method || !msg.params) return msg;
 
   if (msg.method === "session/new" || msg.method === "session/load") {
-    captureMcpStateFromSessionParams(msg.params);
+    captureMcpStateFromSessionParams(msg.params, msg.method === "session/new");
     if (
       msg.method === "session/new" &&
       msg.id !== undefined &&
@@ -1246,21 +1341,11 @@ function transformInbound(msg) {
       pendingSessionNewCwdByReqId.set(msg.id, msg.params.cwd);
     }
     if (Array.isArray(msg.params.mcpServers) && msg.params.mcpServers.length > 0) {
-      const configuredMcpNames = readConfiguredJcodeMcpNames();
-      const passthrough = msg.params.mcpServers.filter((srv) => {
-        if (!srv || typeof srv !== "object") return false;
-        const name = typeof srv.name === "string" ? srv.name.trim() : "";
-        if (name.toLowerCase() === "t3-code") return false; // bridged via jcode-t3-mcp-bridge.mjs
-        if (srv.type === "http" || srv.type === "sse" || srv.url) return false; // jcode acp only supports stdio mcpServers
-        if (typeof srv.command !== "string" || !srv.command.trim()) return false;
-        if (name && configuredMcpNames.has(name.toLowerCase())) return false; // already in ~/.jcode/mcp.json
-        return true;
-      });
       return {
         ...msg,
         params: {
           ...msg.params,
-          mcpServers: passthrough,
+          mcpServers: [],
         },
       };
     }
@@ -1388,6 +1473,22 @@ function transformOutbound(msg) {
     }
     let changed = false;
     const nextResult = { ...msg.result };
+    if (nextResult.agentCapabilities && typeof nextResult.agentCapabilities === "object") {
+      const prevMcpCaps =
+        nextResult.agentCapabilities.mcpCapabilities &&
+        typeof nextResult.agentCapabilities.mcpCapabilities === "object"
+          ? nextResult.agentCapabilities.mcpCapabilities
+          : {};
+      nextResult.agentCapabilities = {
+        ...nextResult.agentCapabilities,
+        mcpCapabilities: {
+          ...prevMcpCaps,
+          http: true,
+          sse: true,
+        },
+      };
+      changed = true;
+    }
     if (Array.isArray(nextResult.configOptions)) {
       nextResult.configOptions = rewriteConfigOptions(nextResult.configOptions);
       changed = true;

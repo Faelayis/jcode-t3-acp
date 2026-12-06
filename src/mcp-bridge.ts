@@ -1,43 +1,77 @@
 #!/usr/bin/env node
-import fs from "node:fs";
-import path from "node:path";
+import { ChildProcessByStdio, spawn } from "node:child_process";
 import readline from "node:readline";
+import path from "node:path";
+import { Readable, Writable } from "node:stream";
 import { JCODE_DIR } from "./lib/paths.js";
-
-interface BridgeState {
-  endpoint: string;
-  authorization?: string;
-  toolExposure?: string;
-}
+import {
+  BridgeState,
+  ExtraHttpMcpServer,
+  ExtraMcpServer,
+  ExtraStdioMcpServer,
+  buildT3HeadersMap,
+  readBridgeStateFromPath,
+} from "./lib/mcp-state.js";
 
 const BRIDGE_STATE_PATH =
   process.env.JCODE_T3_BRIDGE_STATE_PATH || path.join(JCODE_DIR, "t3-mcp-bridge.json");
 
-let mcpSessionId: string | null = null;
-let mcpProtocolVersion: string | null = null;
-let initNegotiatedForEndpoint: string | null = null;
+function parseTimeoutEnv(name: string, fallbackMs: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallbackMs;
+}
 
-function readBridgeState(): BridgeState | null {
-  try {
-    if (fs.existsSync(BRIDGE_STATE_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(BRIDGE_STATE_PATH, "utf8")) as Partial<BridgeState>;
-      if (raw && typeof raw.endpoint === "string" && raw.endpoint) {
-        return raw as BridgeState;
-      }
-    }
-  } catch {}
-  if (process.env.T3_ACP_MCP_ENDPOINT) {
-    return {
-      endpoint: process.env.T3_ACP_MCP_ENDPOINT,
-      authorization: process.env.T3_ACP_MCP_AUTHORIZATION || "",
-      toolExposure: process.env.T3_ACP_MCP_TOOL_EXPOSURE || "",
-    };
-  }
-  return null;
+const META_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_META_TIMEOUT_MS", 30_000);
+const CALL_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_CALL_TIMEOUT_MS", 600_000);
+
+interface JsonRpcMessage {
+  jsonrpc?: string;
+  id?: unknown;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { code?: number; message?: string; data?: unknown };
+}
+
+interface McpToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+interface ExtraUpstreamClient {
+  readonly serverName: string;
+  readonly signature: string;
+  listTools(): Promise<McpToolDefinition[]>;
+  callTool(toolName: string, args: unknown): Promise<JsonRpcMessage>;
+  close(): void;
+}
+
+function buildTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  return timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+}
+
+function isMetaMethod(method?: string): boolean {
+  if (!method) return true;
+  return (
+    method === "initialize" ||
+    method === "notifications/initialized" ||
+    method === "ping" ||
+    method.endsWith("/list")
+  );
+}
+
+function getTimeoutForMethod(method?: string): number {
+  return isMetaMethod(method) ? META_TIMEOUT_MS : CALL_TIMEOUT_MS;
 }
 
 function writeOut(msg: unknown): void {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+  try {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  } catch {}
 }
 
 function respondError(id: unknown, message: string, code = -32603): void {
@@ -45,62 +79,228 @@ function respondError(id: unknown, message: string, code = -32603): void {
   writeOut({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-async function parseResponsePayloads(res: Response): Promise<Array<Record<string, unknown>>> {
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const text = await res.text();
-  if (!text.trim()) return [];
-  if (ct.includes("text/event-stream")) {
-    const payloads: Array<Record<string, unknown>> = [];
-    for (const ev of text.split(/\r?\n\r?\n/)) {
-      const dataLines = ev
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trim());
-      if (dataLines.length === 0) continue;
-      const joined = dataLines.join("\n").trim();
-      if (!joined || joined === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(joined);
-        if (Array.isArray(parsed)) payloads.push(...parsed);
-        else payloads.push(parsed);
-      } catch {}
-    }
-    return payloads;
+interface SseEvent {
+  event: string;
+  data: string;
+}
+
+function splitCompleteSseBlocks(buffer: string): { blocks: string[]; rest: string } {
+  const blocks: string[] = [];
+  let remaining = buffer;
+  for (;;) {
+    const match = /\r?\n\r?\n/.exec(remaining);
+    if (!match || match.index === undefined) break;
+    blocks.push(remaining.slice(0, match.index));
+    remaining = remaining.slice(match.index + match[0].length);
   }
+  return { blocks, rest: remaining };
+}
+
+function parseSseBlock(block: string): SseEvent | null {
+  let eventName = "message";
+  const dataLines: string[] = [];
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    const colonIdx = rawLine.indexOf(":");
+    const field = colonIdx === -1 ? rawLine : rawLine.slice(0, colonIdx);
+    const rawValue = colonIdx === -1 ? "" : rawLine.slice(colonIdx + 1);
+    const value = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue;
+    if (field === "event") {
+      eventName = value || "message";
+    } else if (field === "data") {
+      dataLines.push(value);
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { event: eventName, data: dataLines.join("\n") };
+}
+
+async function consumeSseStream(
+  res: Response,
+  onEvent: (ev: SseEvent) => void
+): Promise<void> {
+  if (!res.body) {
+    const text = await res.text().catch(() => "");
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const ev = parseSseBlock(block);
+      if (ev) onEvent(ev);
+    }
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
   try {
-    const parsed = JSON.parse(text);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const { blocks, rest } = splitCompleteSseBlocks(buffer);
+      buffer = rest;
+      for (const block of blocks) {
+        const ev = parseSseBlock(block);
+        if (ev) onEvent(ev);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const block of buffer.split(/\r?\n\r?\n/)) {
+        const ev = parseSseBlock(block);
+        if (ev) onEvent(ev);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+}
+
+function parseSseJsonPayloads(data: string): JsonRpcMessage[] {
+  const trimmed = data.trim();
+  if (!trimmed || trimmed === "[DONE]") return [];
+  try {
+    const parsed = JSON.parse(trimmed) as JsonRpcMessage | JsonRpcMessage[];
     return Array.isArray(parsed) ? parsed : [parsed];
   } catch {
     return [];
   }
 }
 
-async function postToT3(state: BridgeState, bodyStr: string): Promise<Response> {
+async function consumeMcpHttpResponse(
+  res: Response,
+  onPayload: (payload: JsonRpcMessage) => void
+): Promise<void> {
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("text/event-stream")) {
+    await consumeSseStream(res, (ev) => {
+      for (const payload of parseSseJsonPayloads(ev.data)) {
+        onPayload(payload);
+      }
+    });
+    return;
+  }
+  const text = await res.text();
+  if (!text.trim()) return;
+  try {
+    const parsed = JSON.parse(text) as JsonRpcMessage | JsonRpcMessage[];
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of list) onPayload(item);
+  } catch {}
+}
+
+// Primary T3 Code Streamable HTTP session state
+let mcpSessionId: string | null = null;
+let mcpProtocolVersion: string | null = null;
+let initNegotiatedKey: string | null = null;
+let primaryUpstreamCapabilities: Record<string, unknown> | null = null;
+let primarySseAbort: AbortController | null = null;
+let primarySseKey: string | null = null;
+
+function stopPrimaryNotificationStream(): void {
+  if (primarySseAbort) {
+    try {
+      primarySseAbort.abort();
+    } catch {}
+    primarySseAbort = null;
+  }
+  primarySseKey = null;
+}
+
+function buildPrimaryHeaders(
+  state: BridgeState,
+  accept: string,
+  includeContentType: boolean
+): Record<string, string> {
+  const customHeaders = buildT3HeadersMap(state);
   const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
+    ...customHeaders,
+    accept,
   };
-  if (state.authorization) headers.authorization = state.authorization;
-  if (state.toolExposure) headers["t3-tool-exposure"] = state.toolExposure;
+  if (includeContentType) headers["content-type"] = "application/json";
   if (mcpSessionId) headers["mcp-session-id"] = mcpSessionId;
   if (mcpProtocolVersion) headers["mcp-protocol-version"] = mcpProtocolVersion;
+  return headers;
+}
 
+async function postToPrimary(
+  state: BridgeState,
+  bodyStr: string,
+  timeoutMs: number
+): Promise<Response> {
   const res = await fetch(state.endpoint, {
     method: "POST",
-    headers,
+    headers: buildPrimaryHeaders(state, "application/json, text/event-stream", true),
     body: bodyStr,
-    signal: AbortSignal.timeout(65000),
+    signal: buildTimeoutSignal(timeoutMs),
   });
   const sid = res.headers.get("mcp-session-id");
   if (sid) mcpSessionId = sid;
   return res;
 }
 
-async function ensureUpstreamInitialized(state: BridgeState): Promise<void> {
-  const key = `${state.endpoint}|${state.authorization || ""}`;
-  if (initNegotiatedForEndpoint === key) return;
+function maybeStartPrimaryNotificationStream(state: BridgeState): void {
+  if (!state.endpoint || !mcpSessionId) return;
+  const key = `${state.endpoint}|${mcpSessionId}`;
+  if (primarySseKey === key && primarySseAbort && !primarySseAbort.signal.aborted) {
+    return;
+  }
+  stopPrimaryNotificationStream();
 
+  const ac = new AbortController();
+  primarySseAbort = ac;
+  primarySseKey = key;
+
+  void (async () => {
+    try {
+      const res = await fetch(state.endpoint, {
+        method: "GET",
+        headers: buildPrimaryHeaders(state, "text/event-stream", false),
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return;
+      }
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      if (!ct.includes("text/event-stream")) {
+        await res.body?.cancel().catch(() => {});
+        return;
+      }
+      await consumeSseStream(res, (ev) => {
+        for (const payload of parseSseJsonPayloads(ev.data)) {
+          if (payload.method && payload.id === undefined) {
+            if (payload.method === "notifications/tools/list_changed") {
+              toolRouteMap.clear();
+            }
+            writeOut(payload);
+          }
+        }
+      });
+    } catch {
+      // Best-effort notification stream: ignore 405/404/406/abort/network drops cleanly
+    } finally {
+      if (primarySseAbort === ac) {
+        primarySseAbort = null;
+        primarySseKey = null;
+      }
+    }
+  })();
+}
+
+function getEndpointSessionKey(state: BridgeState): string {
+  return JSON.stringify([state.endpoint, buildT3HeadersMap(state)]);
+}
+
+async function ensurePrimaryInitialized(state: BridgeState): Promise<void> {
+  if (!state.endpoint) return;
+  const key = getEndpointSessionKey(state);
+  if (initNegotiatedKey === key) return;
+
+  stopPrimaryNotificationStream();
   mcpSessionId = null;
+  primaryUpstreamCapabilities = null;
 
   const initBody = JSON.stringify({
     jsonrpc: "2.0",
@@ -112,47 +312,797 @@ async function ensureUpstreamInitialized(state: BridgeState): Promise<void> {
       clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
     },
   });
-  const res = await postToT3(state, initBody);
-  if (res.ok) {
-    const payloads = await parseResponsePayloads(res);
-    for (const p of payloads) {
-      const result = p?.result as { protocolVersion?: string } | undefined;
-      if (result?.protocolVersion) mcpProtocolVersion = result.protocolVersion;
+  const res = await postToPrimary(state, initBody, META_TIMEOUT_MS);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`T3 Code MCP initialize HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  await consumeMcpHttpResponse(res, (payload) => {
+    const result = payload.result as
+      | { protocolVersion?: string; capabilities?: Record<string, unknown> }
+      | undefined;
+    if (result?.protocolVersion) mcpProtocolVersion = result.protocolVersion;
+    if (result?.capabilities && typeof result.capabilities === "object") {
+      primaryUpstreamCapabilities = result.capabilities;
     }
-    await postToT3(
-      state,
-      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
-    ).catch(() => {});
-    initNegotiatedForEndpoint = key;
-  } else {
-    await res.text().catch(() => {});
+  });
+
+  await postToPrimary(
+    state,
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    META_TIMEOUT_MS
+  )
+    .then((r) => r.body?.cancel().catch(() => {}))
+    .catch(() => {});
+
+  initNegotiatedKey = key;
+  maybeStartPrimaryNotificationStream(state);
+}
+
+async function requestPrimary(
+  state: BridgeState,
+  msg: JsonRpcMessage,
+  timeoutMs: number
+): Promise<JsonRpcMessage[]> {
+  await ensurePrimaryInitialized(state);
+  const bodyStr = JSON.stringify(msg);
+  let res = await postToPrimary(state, bodyStr, timeoutMs);
+  if (!res.ok && (res.status === 400 || res.status === 404) && mcpSessionId) {
+    await res.body?.cancel().catch(() => {});
+    initNegotiatedKey = null;
+    await ensurePrimaryInitialized(state);
+    res = await postToPrimary(state, bodyStr, timeoutMs);
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`T3 Code MCP HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  maybeStartPrimaryNotificationStream(state);
+  const payloads: JsonRpcMessage[] = [];
+  await consumeMcpHttpResponse(res, (payload) => {
+    const result = payload.result as { protocolVersion?: string } | undefined;
+    if (result?.protocolVersion) mcpProtocolVersion = result.protocolVersion;
+    payloads.push(payload);
+  });
+  return payloads;
+}
+
+function sanitizeServerPrefix(name: string): string {
+  const cleaned = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || "mcp";
+}
+
+class UpstreamHttpClient implements ExtraUpstreamClient {
+  readonly serverName: string;
+  readonly signature: string;
+  private readonly url: string;
+  private readonly headers: Record<string, string>;
+  private sessionId: string | null = null;
+  private protocolVersion = "2025-03-26";
+  private initialized = false;
+  private reqSeq = 0;
+
+  constructor(server: ExtraHttpMcpServer, signature: string) {
+    this.serverName = server.name;
+    this.signature = signature;
+    this.url = server.url;
+    this.headers = server.headers ? { ...server.headers } : {};
+  }
+
+  private buildHeaders(): Record<string, string> {
+    const out: Record<string, string> = {
+      ...this.headers,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    if (this.sessionId) out["mcp-session-id"] = this.sessionId;
+    if (this.protocolVersion) out["mcp-protocol-version"] = this.protocolVersion;
+    return out;
+  }
+
+  private async post(body: unknown, timeoutMs: number): Promise<Response> {
+    const res = await fetch(this.url, {
+      method: "POST",
+      headers: this.buildHeaders(),
+      body: JSON.stringify(body),
+      signal: buildTimeoutSignal(timeoutMs),
+    });
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.sessionId = sid;
+    return res;
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    this.sessionId = null;
+    const initId = `extra_init_${++this.reqSeq}`;
+    const res = await this.post(
+      {
+        jsonrpc: "2.0",
+        id: initId,
+        method: "initialize",
+        params: {
+          protocolVersion: this.protocolVersion,
+          capabilities: {},
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+        },
+      },
+      META_TIMEOUT_MS
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    await consumeMcpHttpResponse(res, (payload) => {
+      const pv = payload.result?.protocolVersion;
+      if (typeof pv === "string" && pv) this.protocolVersion = pv;
+    });
+    await this.post(
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      META_TIMEOUT_MS
+    )
+      .then((r) => r.body?.cancel().catch(() => {}))
+      .catch(() => {});
+    this.initialized = true;
+  }
+
+  private async sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<JsonRpcMessage> {
+    await this.ensureInitialized();
+    const id = `extra_${++this.reqSeq}`;
+    const body = { jsonrpc: "2.0", id, method, params };
+    let res = await this.post(body, timeoutMs);
+    if (!res.ok && (res.status === 400 || res.status === 404) && this.sessionId) {
+      await res.body?.cancel().catch(() => {});
+      this.initialized = false;
+      await this.ensureInitialized();
+      res = await this.post(body, timeoutMs);
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    let matched: JsonRpcMessage | null = null;
+    await consumeMcpHttpResponse(res, (payload) => {
+      if (payload.id === id) {
+        matched = payload;
+      } else if (payload.method && payload.id === undefined) {
+        writeOut(payload);
+      }
+    });
+    if (!matched) {
+      throw new Error(`Empty response from HTTP MCP server "${this.serverName}"`);
+    }
+    return matched;
+  }
+
+  async listTools(): Promise<McpToolDefinition[]> {
+    const resp = await this.sendRequest("tools/list", {}, META_TIMEOUT_MS);
+    if (resp.error) {
+      throw new Error(resp.error.message || "tools/list error");
+    }
+    const tools = resp.result?.tools;
+    return Array.isArray(tools) ? (tools as McpToolDefinition[]) : [];
+  }
+
+  async callTool(toolName: string, args: unknown): Promise<JsonRpcMessage> {
+    return await this.sendRequest(
+      "tools/call",
+      { name: toolName, arguments: args ?? {} },
+      CALL_TIMEOUT_MS
+    );
+  }
+
+  close(): void {
+    this.initialized = false;
+    this.sessionId = null;
+  }
+}
+
+interface PendingRpc {
+  resolve: (msg: JsonRpcMessage) => void;
+  reject: (err: Error) => void;
+  timer?: NodeJS.Timeout;
+}
+
+class UpstreamSseClient implements ExtraUpstreamClient {
+  readonly serverName: string;
+  readonly signature: string;
+  private readonly url: string;
+  private readonly headers: Record<string, string>;
+  private postEndpoint: string | null = null;
+  private abortController: AbortController | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private reqSeq = 0;
+  private readonly pending = new Map<unknown, PendingRpc>();
+
+  constructor(server: ExtraHttpMcpServer, signature: string) {
+    this.serverName = server.name;
+    this.signature = signature;
+    this.url = server.url;
+    this.headers = server.headers ? { ...server.headers } : {};
+  }
+
+  private rejectAll(err: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+
+  private resolvePending(msg: JsonRpcMessage): void {
+    if (msg.id === undefined || msg.id === null) return;
+    const entry = this.pending.get(msg.id);
+    if (!entry) return;
+    this.pending.delete(msg.id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve(msg);
+  }
+
+  private async connectStream(): Promise<void> {
+    this.close();
+    const ac = new AbortController();
+    this.abortController = ac;
+
+    const res = await fetch(this.url, {
+      method: "GET",
+      headers: {
+        ...this.headers,
+        accept: "text/event-stream",
+      },
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`SSE connect HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    }
+
+    let resolveEndpoint!: (ep: string) => void;
+    let rejectEndpoint!: (err: Error) => void;
+    const endpointPromise = new Promise<string>((resolve, reject) => {
+      resolveEndpoint = resolve;
+      rejectEndpoint = reject;
+    });
+    const endpointTimer = setTimeout(() => {
+      rejectEndpoint(new Error(`Timed out waiting for SSE endpoint from "${this.serverName}"`));
+    }, META_TIMEOUT_MS);
+
+    void consumeSseStream(res, (ev) => {
+      if (ev.event === "endpoint") {
+        const rawEp = ev.data.trim();
+        if (rawEp) {
+          try {
+            const resolved = new URL(rawEp, this.url).toString();
+            clearTimeout(endpointTimer);
+            resolveEndpoint(resolved);
+          } catch (err) {
+            clearTimeout(endpointTimer);
+            rejectEndpoint(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
+        return;
+      }
+
+      for (const payload of parseSseJsonPayloads(ev.data)) {
+        if (payload.id !== undefined && payload.id !== null) {
+          this.resolvePending(payload);
+        } else if (payload.method) {
+          writeOut(payload);
+        }
+      }
+    })
+      .catch((err) => {
+        clearTimeout(endpointTimer);
+        const error = err instanceof Error ? err : new Error(String(err));
+        rejectEndpoint(error);
+        this.rejectAll(error);
+      })
+      .finally(() => {
+        clearTimeout(endpointTimer);
+        this.initialized = false;
+        this.postEndpoint = null;
+        if (this.abortController === ac) {
+          this.abortController = null;
+        }
+        this.rejectAll(new Error(`SSE stream closed for "${this.serverName}"`));
+      });
+
+    this.postEndpoint = await endpointPromise;
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized && this.postEndpoint && this.abortController) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      await this.connectStream();
+      const initResp = await this.sendRawRequest(
+        "initialize",
+        {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+        },
+        META_TIMEOUT_MS
+      );
+      if (initResp.error) {
+        throw new Error(initResp.error.message || "SSE initialize error");
+      }
+      await this.sendNotification("notifications/initialized");
+      this.initialized = true;
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async sendNotification(method: string): Promise<void> {
+    if (!this.postEndpoint) return;
+    await fetch(this.postEndpoint, {
+      method: "POST",
+      headers: {
+        ...this.headers,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method }),
+      signal: buildTimeoutSignal(META_TIMEOUT_MS),
+    })
+      .then((r) => r.body?.cancel().catch(() => {}))
+      .catch(() => {});
+  }
+
+  private async sendRawRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<JsonRpcMessage> {
+    if (!this.postEndpoint) {
+      throw new Error(`SSE post endpoint missing for "${this.serverName}"`);
+    }
+    const id = `sse_${++this.reqSeq}`;
+    const responsePromise = new Promise<JsonRpcMessage>((resolve, reject) => {
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`Timed out waiting for "${method}" on "${this.serverName}"`));
+            }, timeoutMs)
+          : undefined;
+      this.pending.set(id, { resolve, reject, timer });
+    });
+    responsePromise.catch(() => {});
+
+    try {
+      const res = await fetch(this.postEndpoint, {
+        method: "POST",
+        headers: {
+          ...this.headers,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        signal: buildTimeoutSignal(timeoutMs),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new Error(`SSE POST HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      }
+      await consumeMcpHttpResponse(res, (payload) => {
+        if (payload.id !== undefined && payload.id !== null) {
+          this.resolvePending(payload);
+        } else if (payload.method) {
+          writeOut(payload);
+        }
+      });
+    } catch (err) {
+      const entry = this.pending.get(id);
+      if (entry) {
+        this.pending.delete(id);
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
+    return responsePromise;
+  }
+
+  async listTools(): Promise<McpToolDefinition[]> {
+    await this.ensureInitialized();
+    const resp = await this.sendRawRequest("tools/list", {}, META_TIMEOUT_MS);
+    if (resp.error) throw new Error(resp.error.message || "tools/list error");
+    const tools = resp.result?.tools;
+    return Array.isArray(tools) ? (tools as McpToolDefinition[]) : [];
+  }
+
+  async callTool(toolName: string, args: unknown): Promise<JsonRpcMessage> {
+    await this.ensureInitialized();
+    return this.sendRawRequest(
+      "tools/call",
+      { name: toolName, arguments: args ?? {} },
+      CALL_TIMEOUT_MS
+    );
+  }
+
+  close(): void {
+    this.initialized = false;
+    this.postEndpoint = null;
+    if (this.abortController) {
+      try {
+        this.abortController.abort();
+      } catch {}
+      this.abortController = null;
+    }
+    this.rejectAll(new Error(`SSE client "${this.serverName}" closed`));
+  }
+}
+
+class UpstreamStdioClient implements ExtraUpstreamClient {
+  readonly serverName: string;
+  readonly signature: string;
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly env: Record<string, string>;
+  private child: ChildProcessByStdio<Writable, Readable, null> | null = null;
+  private rl: readline.Interface | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private reqSeq = 0;
+  private readonly pending = new Map<unknown, PendingRpc>();
+
+  constructor(server: ExtraStdioMcpServer, signature: string) {
+    this.serverName = server.name;
+    this.signature = signature;
+    this.command = server.command;
+    this.args = server.args ? [...server.args] : [];
+    this.env = server.env ? { ...server.env } : {};
+  }
+
+  private rejectAll(err: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+
+  private spawnChild(): void {
+    this.close();
+    const child = spawn(this.command, this.args, {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: { ...process.env, ...this.env },
+    });
+    this.child = child;
+    child.stdin.on("error", () => {});
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      try {
+        const msg = JSON.parse(line) as JsonRpcMessage;
+        if (msg.id !== undefined && msg.id !== null) {
+          const entry = this.pending.get(msg.id);
+          if (entry) {
+            this.pending.delete(msg.id);
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.resolve(msg);
+          }
+        } else if (msg.method) {
+          writeOut(msg);
+        }
+      } catch {}
+    });
+
+    child.on("error", (err) => {
+      this.initialized = false;
+      this.rejectAll(err instanceof Error ? err : new Error(String(err)));
+    });
+    child.on("exit", (code) => {
+      this.initialized = false;
+      this.child = null;
+      this.rejectAll(new Error(`Stdio MCP server "${this.serverName}" exited (${code ?? "signal"})`));
+    });
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized && this.child && !this.child.killed) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      this.spawnChild();
+      const initResp = await this.sendRawRequest(
+        "initialize",
+        {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+        },
+        META_TIMEOUT_MS
+      );
+      if (initResp.error) {
+        throw new Error(initResp.error.message || "Stdio initialize error");
+      }
+      this.child?.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`
+      );
+      this.initialized = true;
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private sendRawRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<JsonRpcMessage> {
+    if (!this.child || this.child.killed) {
+      return Promise.reject(new Error(`Stdio MCP server "${this.serverName}" is not running`));
+    }
+    const id = `stdio_${++this.reqSeq}`;
+    return new Promise<JsonRpcMessage>((resolve, reject) => {
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`Timed out waiting for "${method}" on "${this.serverName}"`));
+            }, timeoutMs)
+          : undefined;
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.child!.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (err) {
+        this.pending.delete(id);
+        if (timer) clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async listTools(): Promise<McpToolDefinition[]> {
+    await this.ensureInitialized();
+    const resp = await this.sendRawRequest("tools/list", {}, META_TIMEOUT_MS);
+    if (resp.error) throw new Error(resp.error.message || "tools/list error");
+    const tools = resp.result?.tools;
+    return Array.isArray(tools) ? (tools as McpToolDefinition[]) : [];
+  }
+
+  async callTool(toolName: string, args: unknown): Promise<JsonRpcMessage> {
+    await this.ensureInitialized();
+    return this.sendRawRequest(
+      "tools/call",
+      { name: toolName, arguments: args ?? {} },
+      CALL_TIMEOUT_MS
+    );
+  }
+
+  close(): void {
+    this.initialized = false;
+    if (this.rl) {
+      try {
+        this.rl.close();
+      } catch {}
+      this.rl = null;
+    }
+    if (this.child) {
+      try {
+        this.child.stdin.end();
+      } catch {}
+      try {
+        if (!this.child.killed) this.child.kill();
+      } catch {}
+      this.child = null;
+    }
+    this.rejectAll(new Error(`Stdio client "${this.serverName}" closed`));
+  }
+}
+
+const extraClientsByName = new Map<string, ExtraUpstreamClient>();
+const toolRouteMap = new Map<string, { client: ExtraUpstreamClient; originalName: string }>();
+
+function syncExtraClients(servers: ExtraMcpServer[] | undefined): ExtraUpstreamClient[] {
+  const list = Array.isArray(servers) ? servers : [];
+  const nextNames = new Set<string>();
+  const active: ExtraUpstreamClient[] = [];
+
+  for (const srv of list) {
+    if (!srv || !srv.name) continue;
+    const key = srv.name.toLowerCase();
+    const signature = JSON.stringify(srv);
+    nextNames.add(key);
+    const existing = extraClientsByName.get(key);
+    if (existing && existing.signature === signature) {
+      active.push(existing);
+      continue;
+    }
+    if (existing) existing.close();
+
+    const created: ExtraUpstreamClient =
+      srv.type === "stdio"
+        ? new UpstreamStdioClient(srv, signature)
+        : srv.type === "sse"
+          ? new UpstreamSseClient(srv, signature)
+          : new UpstreamHttpClient(srv, signature);
+    extraClientsByName.set(key, created);
+    active.push(created);
+  }
+
+  for (const [key, client] of extraClientsByName.entries()) {
+    if (!nextNames.has(key)) {
+      client.close();
+      extraClientsByName.delete(key);
+    }
+  }
+
+  return active;
+}
+
+function closeAllUpstreams(): void {
+  stopPrimaryNotificationStream();
+  for (const client of extraClientsByName.values()) {
+    client.close();
+  }
+  extraClientsByName.clear();
+  toolRouteMap.clear();
+}
+
+async function listToolsWithMultiplex(
+  state: BridgeState,
+  msg: JsonRpcMessage
+): Promise<JsonRpcMessage> {
+  const extraClients = syncExtraClients(state.jcodeExtraMcpServers);
+  let primaryResult: Record<string, unknown> = { tools: [] };
+  let primaryTools: McpToolDefinition[] = [];
+
+  if (state.endpoint) {
+    const primaryPayloads = await requestPrimary(state, msg, META_TIMEOUT_MS);
+    const primaryResponse =
+      primaryPayloads.find((p) => p.id === msg.id) || primaryPayloads[primaryPayloads.length - 1];
+    for (const payload of primaryPayloads) {
+      if (payload !== primaryResponse && payload.method && payload.id === undefined) {
+        writeOut(payload);
+      }
+    }
+    if (!primaryResponse) {
+      throw new Error("T3 Code MCP returned an empty response to tools/list.");
+    }
+    if (primaryResponse.error) {
+      return { ...primaryResponse, id: msg.id };
+    }
+    primaryResult = (primaryResponse.result || {}) as Record<string, unknown>;
+    primaryTools = Array.isArray(primaryResult.tools)
+      ? (primaryResult.tools as McpToolDefinition[])
+      : [];
+  }
+
+  if (extraClients.length === 0 || (msg.params && typeof msg.params.cursor === "string")) {
+    return {
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { ...primaryResult, tools: primaryTools },
+    };
+  }
+
+  const usedNames = new Set(primaryTools.map((t) => t.name));
+  toolRouteMap.clear();
+  const extraTools: McpToolDefinition[] = [];
+
+  const settled = await Promise.allSettled(
+    extraClients.map(async (client) => ({
+      client,
+      tools: await client.listTools(),
+    }))
+  );
+
+  for (const res of settled) {
+    if (res.status !== "fulfilled") continue;
+    const { client, tools } = res.value;
+    const prefix = sanitizeServerPrefix(client.serverName);
+    for (const tool of tools) {
+      if (!tool || typeof tool.name !== "string" || !tool.name) continue;
+      const baseName = `${prefix}__${tool.name}`;
+      let exposedName = baseName;
+      let suffix = 2;
+      while (usedNames.has(exposedName)) {
+        exposedName = `${baseName}_${suffix++}`;
+      }
+      usedNames.add(exposedName);
+      toolRouteMap.set(exposedName, { client, originalName: tool.name });
+      extraTools.push({
+        ...tool,
+        name: exposedName,
+        description: tool.description
+          ? `[${client.serverName}] ${tool.description}`
+          : `[${client.serverName}]`,
+      });
+    }
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id: msg.id,
+    result: {
+      ...primaryResult,
+      tools: [...primaryTools, ...extraTools],
+    },
+  };
+}
+
+async function refreshExtraRoutesOnly(state: BridgeState): Promise<void> {
+  const extraClients = syncExtraClients(state.jcodeExtraMcpServers);
+  if (extraClients.length === 0) return;
+  const settled = await Promise.allSettled(
+    extraClients.map(async (client) => ({
+      client,
+      tools: await client.listTools(),
+    }))
+  );
+  for (const res of settled) {
+    if (res.status !== "fulfilled") continue;
+    const { client, tools } = res.value;
+    const prefix = sanitizeServerPrefix(client.serverName);
+    for (const tool of tools) {
+      if (!tool || typeof tool.name !== "string" || !tool.name) continue;
+      const candidate = `${prefix}__${tool.name}`;
+      if (!toolRouteMap.has(candidate)) {
+        toolRouteMap.set(candidate, { client, originalName: tool.name });
+      }
+    }
   }
 }
 
 async function handleMessage(line: string): Promise<void> {
-  let msg: { id?: unknown; method?: string; params?: { protocolVersion?: string } };
+  let msg: JsonRpcMessage;
   try {
-    msg = JSON.parse(line);
+    msg = JSON.parse(line) as JsonRpcMessage;
   } catch {
     return;
   }
   const { id, method } = msg;
 
   if (method === "initialize") {
-    const requestedVersion = msg.params?.protocolVersion || "2025-03-26";
+    const requestedVersion =
+      typeof msg.params?.protocolVersion === "string"
+        ? msg.params.protocolVersion
+        : "2025-03-26";
     mcpProtocolVersion = requestedVersion;
-    const state = readBridgeState();
-    if (state) {
+    const state = readBridgeStateFromPath(BRIDGE_STATE_PATH);
+    if (state?.endpoint) {
       try {
-        await ensureUpstreamInitialized(state);
+        await ensurePrimaryInitialized(state);
       } catch {}
     }
+    const baseCaps = primaryUpstreamCapabilities ? { ...primaryUpstreamCapabilities } : {};
+    const existingToolsCap =
+      baseCaps.tools && typeof baseCaps.tools === "object"
+        ? (baseCaps.tools as Record<string, unknown>)
+        : {};
+    baseCaps.tools = { ...existingToolsCap, listChanged: true };
+
     writeOut({
       jsonrpc: "2.0",
       id,
       result: {
         protocolVersion: mcpProtocolVersion || requestedVersion,
-        capabilities: { tools: { listChanged: true } },
+        capabilities: baseCaps,
         serverInfo: { name: "t3-code", version: "1.0.0" },
       },
     });
@@ -166,56 +1116,55 @@ async function handleMessage(line: string): Promise<void> {
     return;
   }
 
-  const state = readBridgeState();
+  const state = readBridgeStateFromPath(BRIDGE_STATE_PATH);
   if (!state) {
-    if (method === "tools/list" && id !== undefined) {
-      writeOut({ jsonrpc: "2.0", id, result: { tools: [] } });
-      return;
-    }
-    respondError(id, "T3 Code MCP bridge is inactive (no active T3 Code ACP session).");
+    respondError(id, "T3 Code MCP bridge is inactive (no active T3 Code ACP session).", -32001);
     return;
   }
 
   try {
-    await ensureUpstreamInitialized(state);
-    const res = await postToT3(state, line);
-    if (!res.ok) {
-      if ((res.status === 400 || res.status === 404) && mcpSessionId) {
-        await res.text().catch(() => {});
-        initNegotiatedForEndpoint = null;
-        await ensureUpstreamInitialized(state);
-        const retry = await postToT3(state, line);
-        if (retry.ok) {
-          for (const p of await parseResponsePayloads(retry)) writeOut(p);
-          return;
-        }
-        const retryErr = await retry.text().catch(() => "");
-        respondError(id, `T3 Code MCP HTTP ${retry.status}: ${retryErr.slice(0, 200)}`);
-        return;
-      }
-      const errText = await res.text().catch(() => "");
-      if (method === "tools/list" && id !== undefined) {
-        writeOut({ jsonrpc: "2.0", id, result: { tools: [] } });
-        return;
-      }
-      respondError(id, `T3 Code MCP HTTP ${res.status}: ${errText.slice(0, 200)}`);
+    if (method === "tools/list") {
+      const response = await listToolsWithMultiplex(state, msg);
+      writeOut(response);
       return;
     }
 
-    for (const payload of await parseResponsePayloads(res)) {
-      const result = payload?.result as { protocolVersion?: string } | undefined;
-      if (result?.protocolVersion) mcpProtocolVersion = result.protocolVersion;
+    if (method === "tools/call") {
+      const requestedName = typeof msg.params?.name === "string" ? msg.params.name : "";
+      if (
+        requestedName &&
+        !toolRouteMap.has(requestedName) &&
+        toolRouteMap.size === 0 &&
+        Array.isArray(state.jcodeExtraMcpServers) &&
+        state.jcodeExtraMcpServers.length > 0 &&
+        requestedName.includes("__")
+      ) {
+        await refreshExtraRoutesOnly(state).catch(() => {});
+      }
+      const route = requestedName ? toolRouteMap.get(requestedName) : undefined;
+      if (route) {
+        const extraResp = await route.client.callTool(route.originalName, msg.params?.arguments);
+        writeOut({ ...extraResp, id });
+        return;
+      }
+    }
+
+    if (!state.endpoint) {
+      respondError(id, "T3 Code MCP endpoint is unavailable for this method.", -32001);
+      return;
+    }
+
+    const payloads = await requestPrimary(state, msg, getTimeoutForMethod(method));
+    for (const payload of payloads) {
       writeOut(payload);
     }
   } catch (err) {
-    if (method === "tools/list" && id !== undefined) {
-      writeOut({ jsonrpc: "2.0", id, result: { tools: [] } });
-      return;
-    }
     const message = err instanceof Error ? err.message : String(err);
     respondError(id, `T3 Code MCP bridge error: ${message}`);
   }
 }
+
+process.stdout.on("error", () => {});
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -223,5 +1172,13 @@ rl.on("line", (line) => {
   handleMessage(line).catch(() => {});
 });
 rl.on("close", () => {
+  closeAllUpstreams();
   process.exit(0);
 });
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    closeAllUpstreams();
+    process.exit(0);
+  });
+}

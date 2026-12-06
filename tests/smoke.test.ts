@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -334,6 +335,651 @@ describe("jcode-t3-acp CLI", () => {
       assert.match(out, /  \[1\] alpha/);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("mcp-bridge returns -32001 when inactive, forwards headers/SSE/timeout, and multiplexes HTTP+SSE+stdio servers", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-bridge-test-"));
+    const primarySeen: Array<{ method: string; auth?: string; exposure?: string; custom?: string }> = [];
+    const primaryNotificationStreams: http.ServerResponse[] = [];
+    const sseNotificationStreams: http.ServerResponse[] = [];
+    let slowMode = false;
+
+    const primarySrv = http.createServer((req, res) => {
+      if (req.method === "GET") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        primaryNotificationStreams.push(res);
+        res.write(": connected\n\n");
+        return;
+      }
+      let body = "";
+      req.on("data", (c: Buffer) => {
+        body += c.toString();
+      });
+      req.on("end", () => {
+        const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: Record<string, unknown> };
+        primarySeen.push({
+          method: msg.method || "",
+          auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          exposure: typeof req.headers["t3-tool-exposure"] === "string" ? req.headers["t3-tool-exposure"] : undefined,
+          custom: typeof req.headers["x-custom-t3"] === "string" ? req.headers["x-custom-t3"] : undefined,
+        });
+        if (msg.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "prim-sid-1" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: { listChanged: true },
+                  resources: { subscribe: true },
+                  prompts: { listChanged: true },
+                },
+                serverInfo: { name: "mock-t3", version: "1.0" },
+              },
+            })
+          );
+          return;
+        }
+        if (msg.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (msg.method === "tools/list") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [{ name: "t3_ping", description: "Primary ping", inputSchema: { type: "object" } }],
+              },
+            })}\n\n`
+          );
+          res.end();
+          return;
+        }
+        if (msg.method === "tools/call") {
+          const delay = slowMode ? 400 : 10;
+          setTimeout(() => {
+            if (res.writableEnded || res.destroyed) return;
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(
+              `data: ${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "notifications/progress",
+                params: { progress: 1 },
+              })}\n\n`
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { content: [{ type: "text", text: "primary-ok" }] },
+              })}\n\n`
+            );
+            res.end();
+          }, delay);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, result: {} }));
+      });
+    });
+
+    const extraHttpSrv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => {
+        body += c.toString();
+      });
+      req.on("end", () => {
+        const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        if (msg.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "extra-http-1" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }));
+          return;
+        }
+        if (msg.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (msg.method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { tools: [{ name: "echo_http", description: "HTTP tool", inputSchema: { type: "object" } }] },
+            })
+          );
+          return;
+        }
+        if (msg.method === "tools/call") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: `http:${msg.params?.name}:${req.headers["x-extra-hdr"] || ""}:${JSON.stringify(msg.params?.arguments || {})}`,
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, result: {} }));
+      });
+    });
+
+    const extraSseSrv = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/sse") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        sseNotificationStreams.push(res);
+        res.write("event: endpoint\ndata: /messages\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/messages") {
+        let body = "";
+        req.on("data", (c: Buffer) => {
+          body += c.toString();
+        });
+        req.on("end", () => {
+          const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          res.writeHead(202);
+          res.end();
+          const stream = sseNotificationStreams[0];
+          if (!stream || msg.id === undefined) return;
+          if (msg.method === "initialize") {
+            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } })}\n\n`);
+          } else if (msg.method === "tools/list") {
+            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_sse", description: "SSE tool", inputSchema: { type: "object" } }] } })}\n\n`);
+          } else if (msg.method === "tools/call") {
+            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `sse:${msg.params?.name}:${JSON.stringify(msg.params?.arguments || {})}` }] } })}\n\n`);
+          }
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      await Promise.all([
+        new Promise<void>((r) => primarySrv.listen(0, "127.0.0.1", r)),
+        new Promise<void>((r) => extraHttpSrv.listen(0, "127.0.0.1", r)),
+        new Promise<void>((r) => extraSseSrv.listen(0, "127.0.0.1", r)),
+      ]);
+      const pPort = (primarySrv.address() as { port: number }).port;
+      const hPort = (extraHttpSrv.address() as { port: number }).port;
+      const sPort = (extraSseSrv.address() as { port: number }).port;
+
+      const stdioServerScript = path.join(tmpRoot, "extra-stdio-mcp.js");
+      fs.writeFileSync(
+        stdioServerScript,
+        `const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_stdio", description: "Stdio tool", inputSchema: { type: "object" } }] } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "stdio:" + msg.params?.name + ":" + (process.env.STDIO_EXTRA_ENV || "") }] } }) + "\\n");
+  }
+});
+`,
+        "utf8"
+      );
+
+      const bridgeStatePath = path.join(tmpRoot, "bridge-state.json");
+      const bridgeEnv = {
+        ...process.env,
+        JCODE_T3_BRIDGE_STATE_PATH: bridgeStatePath,
+        MCP_BRIDGE_CALL_TIMEOUT_MS: "150",
+        T3_ACP_MCP_ENDPOINT: "",
+        T3_ACP_MCP_AUTHORIZATION: "",
+        T3_ACP_MCP_TOOL_EXPOSURE: "",
+      };
+
+      // 1. Inactive bridge must return -32001 on tools/list (never empty { tools: [] })
+      const inactiveChild = spawn(process.execPath, [bridgePath], { stdio: ["pipe", "pipe", "pipe"], env: bridgeEnv });
+      const inactiveResp = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const t = setTimeout(() => {
+          inactiveChild.kill();
+          reject(new Error("inactive mcp-bridge timed out"));
+        }, 5000);
+        let buf = "";
+        inactiveChild.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          for (const line of buf.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (parsed.id === 10) {
+              clearTimeout(t);
+              inactiveChild.stdin.end();
+              inactiveChild.kill();
+              resolve(parsed);
+            }
+          }
+        });
+        inactiveChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }) + "\n");
+      });
+      assert.equal((inactiveResp.error as { code?: number })?.code, -32001);
+
+      // 2. Active bridge with primary + HTTP + SSE + stdio extra servers
+      fs.writeFileSync(
+        bridgeStatePath,
+        JSON.stringify({
+          endpoint: `http://127.0.0.1:${pPort}/mcp`,
+          authorization: "Bearer t3-tok",
+          toolExposure: "deferred",
+          headers: {
+            Authorization: "Bearer t3-tok",
+            "t3-tool-exposure": "deferred",
+            "x-custom-t3": "yes",
+          },
+          jcodeExtraMcpServers: [
+            {
+              type: "http",
+              name: "my-http",
+              url: `http://127.0.0.1:${hPort}/mcp`,
+              headers: { "x-extra-hdr": "hval" },
+            },
+            {
+              type: "sse",
+              name: "my-sse",
+              url: `http://127.0.0.1:${sPort}/sse`,
+            },
+            {
+              type: "stdio",
+              name: "my-stdio",
+              command: process.execPath,
+              args: [stdioServerScript],
+              env: { STDIO_EXTRA_ENV: "sval" },
+            },
+          ],
+        }),
+        "utf8"
+      );
+
+      const bridge = spawn(process.execPath, [bridgePath], { stdio: ["pipe", "pipe", "pipe"], env: bridgeEnv });
+      const inbox: Array<Record<string, unknown>> = [];
+      let waitResolve: (() => void) | null = null;
+      let outBuf = "";
+      bridge.stdout.on("data", (d: Buffer) => {
+        outBuf += d.toString();
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          inbox.push(JSON.parse(line) as Record<string, unknown>);
+          if (waitResolve) waitResolve();
+        }
+      });
+
+      const waitForMsg = (pred: (m: Record<string, unknown>) => boolean, label: string) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const hit = inbox.find(pred);
+          if (hit) return resolve(hit);
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 8000);
+          const check = () => {
+            const found = inbox.find(pred);
+            if (found) {
+              clearTimeout(timer);
+              waitResolve = null;
+              resolve(found);
+            }
+          };
+          waitResolve = check;
+        });
+
+      const sendReq = (msg: Record<string, unknown>) => bridge.stdin.write(JSON.stringify(msg) + "\n");
+
+      sendReq({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
+      const initMsg = await waitForMsg((m) => m.id === 1, "initialize");
+      const caps = (initMsg.result as { capabilities?: Record<string, unknown> })?.capabilities;
+      assert.ok(caps?.resources, "expected upstream resources capability passthrough");
+      assert.ok(caps?.prompts, "expected upstream prompts capability passthrough");
+      assert.equal((caps?.tools as { listChanged?: boolean })?.listChanged, true);
+
+      sendReq({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+      const listMsg = await waitForMsg((m) => m.id === 2, "tools/list");
+      const tools = ((listMsg.result as { tools?: Array<{ name: string }> })?.tools || []).map((t) => t.name);
+      assert.ok(tools.includes("t3_ping"));
+      assert.ok(tools.includes("my-http__echo_http"));
+      assert.ok(tools.includes("my-sse__echo_sse"));
+      assert.ok(tools.includes("my-stdio__echo_stdio"));
+
+      // Verify primary headers
+      assert.ok(
+        primarySeen.some(
+          (s) => s.method === "tools/list" && s.auth === "Bearer t3-tok" && s.exposure === "deferred" && s.custom === "yes"
+        )
+      );
+
+      // Call primary + HTTP + SSE + stdio tools
+      sendReq({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "t3_ping", arguments: {} } });
+      const primaryCall = await waitForMsg((m) => m.id === 3, "primary tools/call");
+      assert.match(JSON.stringify(primaryCall.result), /primary-ok/);
+      assert.ok(inbox.some((m) => m.method === "notifications/progress"));
+
+      sendReq({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "my-http__echo_http", arguments: { a: 1 } } });
+      const httpCall = await waitForMsg((m) => m.id === 4, "http tools/call");
+      assert.match(JSON.stringify(httpCall.result), /http:echo_http:hval:/);
+
+      sendReq({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "my-sse__echo_sse", arguments: { b: 2 } } });
+      const sseCall = await waitForMsg((m) => m.id === 5, "sse tools/call");
+      assert.match(JSON.stringify(sseCall.result), /sse:echo_sse:/);
+
+      sendReq({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "my-stdio__echo_stdio", arguments: {} } });
+      const stdioCall = await waitForMsg((m) => m.id === 6, "stdio tools/call");
+      assert.match(JSON.stringify(stdioCall.result), /stdio:echo_stdio:sval/);
+
+      // Verify GET SSE notification forwarding
+      assert.ok(primaryNotificationStreams.length > 0, "expected primary GET SSE stream");
+      primaryNotificationStreams[0].write(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`
+      );
+      await waitForMsg((m) => m.method === "notifications/tools/list_changed", "GET SSE notification");
+
+      // Verify custom MCP_BRIDGE_CALL_TIMEOUT_MS triggers timeout error on slow call
+      slowMode = true;
+      sendReq({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "t3_ping", arguments: {} } });
+      const timeoutCall = await waitForMsg((m) => m.id === 7, "slow tools/call timeout");
+      assert.ok(timeoutCall.error, "expected timeout error on slow call");
+
+      bridge.stdin.end();
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          bridge.kill();
+          resolve();
+        }, 2000);
+        bridge.once("close", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    } finally {
+      for (const s of primaryNotificationStreams) {
+        try { s.end(); } catch {}
+      }
+      for (const s of sseNotificationStreams) {
+        try { s.end(); } catch {}
+      }
+      primarySrv.close();
+      extraHttpSrv.close();
+      extraSseSrv.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("agy-shim injects t3-code, sessionMcpServers, and jcode stdio MCPs without duplicating profile config", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-shim-mcp-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      const profileDir = path.join(t3Home, "userdata", "providers", "antigravity", hash);
+      fs.mkdirSync(path.join(profileDir, "antigravity-acp"), { recursive: true });
+      fs.mkdirSync(path.join(profileDir, "config"), { recursive: true });
+      fs.mkdirSync(jcodeHome, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(profileDir, "antigravity-acp", "antigravity-oauth-token"),
+        JSON.stringify({ id_token_email: "shim@example.com" }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(profileDir, "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { "chrome-use": { command: "chrome-use" } } }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "ag-active.json"),
+        JSON.stringify({ hash, alias: "shim", email: "shim@example.com" }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "mcp.json"),
+        JSON.stringify({
+          servers: {
+            "t3-code": { command: "bun", args: ["bridge.js"] },
+            "chrome-use": { command: "chrome-use", args: ["mcp"] },
+            "fae-bridge": { command: "bun", args: ["mcp.ts"], env: { BRIDGE_MACHINE: "win" } },
+          },
+        }),
+        "utf8"
+      );
+      const bridgeStatePath = path.join(tmpRoot, "bridge-state.json");
+      fs.writeFileSync(
+        bridgeStatePath,
+        JSON.stringify({
+          endpoint: "http://127.0.0.1:43210/mcp",
+          authorization: "Bearer ag-tok",
+          toolExposure: "deferred",
+          headers: { Authorization: "Bearer ag-tok", "t3-tool-exposure": "deferred" },
+          sessionMcpServers: [
+            { type: "http", name: "extra-http", url: "http://127.0.0.1:5000/mcp", headers: { "x-k": "v" } },
+            { type: "stdio", name: "chrome-use", command: "dup-should-skip" },
+          ],
+        }),
+        "utf8"
+      );
+
+      // Fake AGY_BIN: extensionless "acp" script in tmpRoot executed via process.execPath
+      fs.writeFileSync(
+        path.join(tmpRoot, "acp"),
+        `const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  process.stdout.write(line + "\\n");
+});
+rl.on("close", () => process.exit(0));
+`,
+        "utf8"
+      );
+
+      const shim = spawn(process.execPath, [cliPath, "agy-shim", "acp"], {
+        cwd: tmpRoot,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          AGY_BIN: process.execPath,
+          JCODE_HOME: jcodeHome,
+          T3_HOME: t3Home,
+          JCODE_T3_BRIDGE_STATE_PATH: bridgeStatePath,
+        },
+      });
+
+      const echoed: Array<Record<string, unknown>> = [];
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => {
+          shim.kill();
+          reject(new Error("agy-shim MCP proxy test timed out"));
+        }, 8000);
+        let buf = "";
+        shim.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            echoed.push(JSON.parse(line) as Record<string, unknown>);
+            if (echoed.length >= 2) {
+              shim.once("close", () => {
+                clearTimeout(t);
+                resolve();
+              });
+              shim.stdin.end();
+            }
+          }
+        });
+        shim.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: tmpRoot, mcpServers: [] } }) + "\n");
+        shim.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId: "s1", cwd: tmpRoot, mcpServers: [] } }) + "\n");
+      });
+
+      for (const reqMsg of echoed) {
+        const servers = ((reqMsg.params as { mcpServers?: Array<Record<string, unknown>> })?.mcpServers) || [];
+        const names = servers.map((s) => s.name);
+        assert.ok(names.includes("t3-code"), "expected t3-code injected");
+        assert.ok(names.includes("extra-http"), "expected extra-http injected");
+        assert.ok(names.includes("fae-bridge"), "expected fae-bridge stdio injected");
+        assert.equal(names.includes("chrome-use"), false, "expected profile chrome-use deduplicated");
+        const t3Srv = servers.find((s) => s.name === "t3-code");
+        assert.equal(t3Srv?.type, "http");
+        assert.equal(t3Srv?.url, "http://127.0.0.1:43210/mcp");
+        const hdrs = (t3Srv?.headers as Array<{ name: string; value: string }>) || [];
+        assert.ok(hdrs.some((h) => h.name === "t3-tool-exposure" && h.value === "deferred"));
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("acp wrapper advertises http/sse mcpCapabilities and preserves captured headers/servers across prompts", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-mcp-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const workDir = path.join(tmpRoot, "workspace");
+      fs.mkdirSync(jcodeHome, { recursive: true });
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(jcodeHome, "mcp.json"),
+        JSON.stringify({ servers: { "preconfigured-srv": { command: "node", args: ["-v"] } } }),
+        "utf8"
+      );
+
+      const child = spawn(process.execPath, [cliPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, JCODE_HOME: jcodeHome, JCODE_SHARED_DAEMON: "1" },
+      });
+
+      let initResp: Record<string, unknown> | undefined;
+      let statusDone = false;
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => {
+          child.kill();
+          reject(new Error("acp wrapper MCP test timed out"));
+        }, 20000);
+        let buf = "";
+        child.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.id === 1) {
+              initResp = msg;
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "session/new",
+                  params: {
+                    cwd: workDir,
+                    mcpServers: [
+                      {
+                        type: "http",
+                        name: "t3-code",
+                        url: "http://127.0.0.1:45678/mcp",
+                        headers: [
+                          { name: "Authorization", value: "Bearer wrap-tok" },
+                          { name: "t3-tool-exposure", value: "deferred" },
+                          { name: "x-wrap-hdr", value: "keep-me" },
+                        ],
+                      },
+                      {
+                        type: "http",
+                        name: "extra-http",
+                        url: "http://127.0.0.1:45679/mcp",
+                        headers: [{ name: "x-ex", value: "1" }],
+                      },
+                      {
+                        name: "preconfigured-srv",
+                        command: "node",
+                        args: ["-v"],
+                        env: [],
+                      },
+                    ],
+                  },
+                }) + "\n"
+              );
+            } else if (msg.id === 2) {
+              const sid = (msg.result as { sessionId?: string })?.sessionId;
+              assert.ok(sid, "expected sessionId from session/new");
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 3,
+                  method: "session/prompt",
+                  params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
+                }) + "\n"
+              );
+            } else if (msg.id === 3) {
+              statusDone = true;
+              clearTimeout(t);
+              child.stdin.end();
+              child.kill();
+              resolve();
+            }
+          }
+        });
+
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: 1, clientCapabilities: {} },
+          }) + "\n"
+        );
+      });
+
+      assert.ok(statusDone);
+      const mcpCaps = (initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } })
+        ?.agentCapabilities?.mcpCapabilities;
+      assert.equal(mcpCaps?.http, true);
+      assert.equal(mcpCaps?.sse, true);
+
+      const bridgeState = JSON.parse(fs.readFileSync(path.join(jcodeHome, "t3-mcp-bridge.json"), "utf8")) as {
+        endpoint?: string;
+        authorization?: string;
+        toolExposure?: string;
+        cwd?: string;
+        headers?: Record<string, string>;
+        sessionMcpServers?: Array<{ name: string }>;
+        jcodeExtraMcpServers?: Array<{ name: string }>;
+      };
+      assert.equal(bridgeState.endpoint, "http://127.0.0.1:45678/mcp");
+      assert.equal(bridgeState.authorization, "Bearer wrap-tok");
+      assert.equal(bridgeState.toolExposure, "deferred");
+      assert.equal(bridgeState.cwd, workDir);
+      assert.equal(bridgeState.headers?.["x-wrap-hdr"], "keep-me");
+      assert.deepEqual(
+        (bridgeState.sessionMcpServers || []).map((s) => s.name),
+        ["extra-http", "preconfigured-srv"]
+      );
+      assert.deepEqual(
+        (bridgeState.jcodeExtraMcpServers || []).map((s) => s.name),
+        ["extra-http"]
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });
