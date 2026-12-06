@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getPackageVersion } from "./lib/paths.js";
 import { runClear, runDoctor, runSetup } from "./lib/setup.js";
 const __dir = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -26,9 +26,7 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     process.exit(0);
 }
 if (cmd === "--version" || cmd === "-v") {
-    const pkgPath = path.resolve(__dir, "..", "package.json");
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    console.log(pkg.version || "0.0.0");
+    console.log(getPackageVersion());
     process.exit(0);
 }
 if (cmd === "setup") {

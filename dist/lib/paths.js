@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 export const HOME_DIR = os.homedir();
 export const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(HOME_DIR, "AppData", "Local");
 export const APPDATA = process.env.APPDATA || path.join(HOME_DIR, "AppData", "Roaming");
@@ -45,4 +46,23 @@ export function resolvePreferredRuntime() {
             return candidate;
     }
     return process.execPath;
+}
+let cachedPackageVersion;
+/** Read and cache the package version from package.json. */
+export function getPackageVersion() {
+    if (cachedPackageVersion !== undefined)
+        return cachedPackageVersion;
+    try {
+        const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json");
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (typeof pkg.version === "string" && pkg.version.trim() !== "") {
+            cachedPackageVersion = pkg.version.trim();
+            return cachedPackageVersion;
+        }
+    }
+    catch {
+        // Fall back to default version when package.json is unreadable
+    }
+    cachedPackageVersion = "0.0.0";
+    return cachedPackageVersion;
 }

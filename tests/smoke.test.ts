@@ -8,6 +8,9 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const expectedVersion = (
+  JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")) as { version: string }
+).version;
 const cliPath = path.join(rootDir, "dist", "cli.js");
 const bridgePath = path.join(rootDir, "dist", "mcp-bridge.js");
 const switchAgPath = path.join(rootDir, "dist", "switch-ag.js");
@@ -18,6 +21,7 @@ describe("jcode-t3-acp CLI", () => {
     assert.match(help, /jcode-t3-acp/);
     const ver = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" }).trim();
     assert.match(ver, /^\d+\.\d+\.\d+/);
+    assert.equal(ver, expectedVersion);
   });
 
   it("runs doctor cleanly", () => {
@@ -91,7 +95,9 @@ describe("jcode-t3-acp CLI", () => {
     const initResp = responses.find((r) => r.id === 1);
     const pingResp = responses.find((r) => r.id === 2);
     assert.ok(initResp);
-    assert.equal((initResp.result as { serverInfo?: { name?: string } })?.serverInfo?.name, "t3-code");
+    const serverInfo = (initResp.result as { serverInfo?: { name?: string; version?: string } })?.serverInfo;
+    assert.equal(serverInfo?.name, "t3-code");
+    assert.equal(serverInfo?.version, expectedVersion);
     assert.ok(pingResp);
   });
 

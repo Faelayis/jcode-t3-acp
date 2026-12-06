@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import path from "node:path";
-import { JCODE_DIR } from "./lib/paths.js";
+import { JCODE_DIR, getPackageVersion } from "./lib/paths.js";
 import { buildT3HeadersMap, readBridgeStateFromPath, } from "./lib/mcp-state.js";
 const BRIDGE_STATE_PATH = process.env.JCODE_T3_BRIDGE_STATE_PATH || path.join(JCODE_DIR, "t3-mcp-bridge.json");
 function parseTimeoutEnv(name, fallbackMs) {
@@ -14,6 +14,7 @@ function parseTimeoutEnv(name, fallbackMs) {
 }
 const META_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_META_TIMEOUT_MS", 30_000);
 const CALL_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_CALL_TIMEOUT_MS", 600_000);
+const PACKAGE_VERSION = getPackageVersion();
 function buildTimeoutSignal(timeoutMs) {
     return timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
 }
@@ -259,7 +260,7 @@ async function ensurePrimaryInitialized(state) {
         params: {
             protocolVersion: mcpProtocolVersion || "2025-03-26",
             capabilities: {},
-            clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+            clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
         },
     });
     const res = await postToPrimary(state, initBody, META_TIMEOUT_MS);
@@ -364,7 +365,7 @@ class UpstreamHttpClient {
             params: {
                 protocolVersion: this.protocolVersion,
                 capabilities: {},
-                clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+                clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
             },
         }, META_TIMEOUT_MS);
         if (!res.ok) {
@@ -539,7 +540,7 @@ class UpstreamSseClient {
             const initResp = await this.sendRawRequest("initialize", {
                 protocolVersion: "2025-03-26",
                 capabilities: {},
-                clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+                clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
             }, META_TIMEOUT_MS);
             if (initResp.error) {
                 throw new Error(initResp.error.message || "SSE initialize error");
@@ -721,7 +722,7 @@ class UpstreamStdioClient {
             const initResp = await this.sendRawRequest("initialize", {
                 protocolVersion: "2025-03-26",
                 capabilities: {},
-                clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+                clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
             }, META_TIMEOUT_MS);
             if (initResp.error) {
                 throw new Error(initResp.error.message || "Stdio initialize error");
@@ -965,7 +966,7 @@ async function handleMessage(line) {
             result: {
                 protocolVersion: mcpProtocolVersion || requestedVersion,
                 capabilities: baseCaps,
-                serverInfo: { name: "t3-code", version: "1.0.0" },
+                serverInfo: { name: "t3-code", version: PACKAGE_VERSION },
             },
         });
         return;

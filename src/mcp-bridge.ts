@@ -3,7 +3,7 @@ import { ChildProcessByStdio, spawn } from "node:child_process";
 import readline from "node:readline";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { JCODE_DIR } from "./lib/paths.js";
+import { JCODE_DIR, getPackageVersion } from "./lib/paths.js";
 import {
   BridgeState,
   ExtraHttpMcpServer,
@@ -25,6 +25,7 @@ function parseTimeoutEnv(name: string, fallbackMs: number): number {
 
 const META_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_META_TIMEOUT_MS", 30_000);
 const CALL_TIMEOUT_MS = parseTimeoutEnv("MCP_BRIDGE_CALL_TIMEOUT_MS", 600_000);
+const PACKAGE_VERSION = getPackageVersion();
 
 interface JsonRpcMessage {
   jsonrpc?: string;
@@ -309,7 +310,7 @@ async function ensurePrimaryInitialized(state: BridgeState): Promise<void> {
     params: {
       protocolVersion: mcpProtocolVersion || "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+      clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
     },
   });
   const res = await postToPrimary(state, initBody, META_TIMEOUT_MS);
@@ -430,7 +431,7 @@ class UpstreamHttpClient implements ExtraUpstreamClient {
         params: {
           protocolVersion: this.protocolVersion,
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
         },
       },
       META_TIMEOUT_MS
@@ -632,7 +633,7 @@ class UpstreamSseClient implements ExtraUpstreamClient {
         {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
         },
         META_TIMEOUT_MS
       );
@@ -829,7 +830,7 @@ class UpstreamStdioClient implements ExtraUpstreamClient {
         {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: "1.0.0" },
+          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
         },
         META_TIMEOUT_MS
       );
@@ -1103,7 +1104,7 @@ async function handleMessage(line: string): Promise<void> {
       result: {
         protocolVersion: mcpProtocolVersion || requestedVersion,
         capabilities: baseCaps,
-        serverInfo: { name: "t3-code", version: "1.0.0" },
+        serverInfo: { name: "t3-code", version: PACKAGE_VERSION },
       },
     });
     return;
