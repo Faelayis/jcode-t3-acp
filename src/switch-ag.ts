@@ -17,6 +17,19 @@ const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
 const JCODE_OAUTH_BAK = path.join(JCODE_DIR, "antigravity_oauth.bak");
 const JCODE_OAUTH_LOCK = path.join(JCODE_DIR, "antigravity_oauth.switch.lock");
 const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
+const AGY_SHIM_PATH = path.join(
+  JCODE_DIR,
+  "bin",
+  process.platform === "win32" ? "agy-shim.exe" : "agy-shim"
+);
+function getJcodeCliEnv() {
+  return {
+    ...process.env,
+    ...(!process.env.JCODE_ANTIGRAVITY_CLI && fs.existsSync(AGY_SHIM_PATH)
+      ? { JCODE_ANTIGRAVITY_CLI: AGY_SHIM_PATH }
+      : {}),
+  };
+}
 function resolveDefaultBin(winPath, unixCandidates) {
   if (process.platform === "win32") return winPath;
   for (const candidate of unixCandidates) {
@@ -127,17 +140,43 @@ function discoverAccounts() {
 }
 
 function getCurrentJcodeAccount() {
+  if (fs.existsSync(AG_ACTIVE_PATH)) {
+    try {
+      const active = JSON.parse(fs.readFileSync(AG_ACTIVE_PATH, "utf8"));
+      const email = (active.email || "").trim();
+      const hash = (active.hash || "").trim();
+      const alias = (active.alias || "").trim();
+      if (email || hash) {
+        return {
+          email,
+          hash,
+          alias,
+          expiresAt: 0,
+          projectId: "aicode-consumers",
+        };
+      }
+    } catch {}
+  }
   if (!fs.existsSync(JCODE_OAUTH_PATH)) return null;
   try {
     const cur = JSON.parse(fs.readFileSync(JCODE_OAUTH_PATH, "utf8"));
     return {
       email: cur.email || "",
+      hash: "",
+      alias: "",
       expiresAt: cur.expires_at || 0,
       projectId: cur.project_id || "aicode-consumers",
     };
   } catch {
     return null;
   }
+}
+
+function isSameAccount(current, acc) {
+  if (!current || !acc) return false;
+  if (current.hash && acc.hash && current.hash === acc.hash) return true;
+  if (current.email && acc.email && current.email.toLowerCase() === acc.email.toLowerCase()) return true;
+  return false;
 }
 
 function formatExpiry(ms) {
@@ -308,7 +347,7 @@ async function printAccountsWithBars(accounts, current, { showHeader, showUsageH
     console.log(`Google Antigravity accounts (${sourceNote}):`);
   }
   accounts.forEach((acc, i) => {
-    const active = current && current.email.toLowerCase() === acc.email.toLowerCase();
+    const active = isSameAccount(current, acc);
     const mark = active ? "*" : " ";
     console.log(`${mark} [${i + 1}] ${acc.alias.padEnd(5)} — ${acc.label} (${acc.email})`);
     for (const line of formatAccountBars(limitsMap.get(acc.hash))) {
@@ -353,7 +392,7 @@ function getGroupUsage(limits, group) {
 function pickBestAccount(accounts, current, { group = "gemini", exclude = new Set(), onlyIfCurrentFull = false } = {}) {
   const limitsMap = loadT3UsageLimits();
   const currentAcc = current
-    ? accounts.find((a) => a.email.toLowerCase() === current.email.toLowerCase()) || null
+    ? accounts.find((a) => isSameAccount(current, a)) || null
     : null;
   const currentUsage = currentAcc ? getGroupUsage(limitsMap.get(currentAcc.hash), group) : null;
 
@@ -389,6 +428,7 @@ function pickBestAccount(accounts, current, { group = "gemini", exclude = new Se
 }
 
 async function withSwitchLock(fn, { timeoutMs = 4000, staleMs = 6000 } = {}) {
+  fs.mkdirSync(JCODE_DIR, { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let locked = false;
   while (Date.now() < deadline) {
@@ -428,6 +468,7 @@ async function withSwitchLock(fn, { timeoutMs = 4000, staleMs = 6000 } = {}) {
 }
 
 function switchTo(account, { restartDaemon = false, quiet = false } = {}) {
+  fs.mkdirSync(JCODE_DIR, { recursive: true });
   const payload = {
     access_token: account.accessToken,
     refresh_token: account.refreshToken,
@@ -453,12 +494,14 @@ function switchTo(account, { restartDaemon = false, quiet = false } = {}) {
   fs.writeFileSync(tmpActive, JSON.stringify(activePayload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmpActive, AG_ACTIVE_PATH);
 
+  const cliEnv = getJcodeCliEnv();
   if (restartDaemon) {
     try {
       execFileSync(JCODE_BIN, ["server", "stop", "--no-update"], {
         encoding: "utf8",
         timeout: 8000,
         stdio: ["ignore", "pipe", "ignore"],
+        env: cliEnv,
       });
     } catch {}
   }
@@ -470,6 +513,7 @@ function switchTo(account, { restartDaemon = false, quiet = false } = {}) {
         encoding: "utf8",
         timeout: 8000,
         stdio: ["ignore", "pipe", "ignore"],
+        env: cliEnv,
       });
       const agLine = out.split("\n").find((l) => l.startsWith("antigravity\t"));
       if (agLine) authSummary = agLine.trim();
@@ -514,24 +558,24 @@ if (cmd === "best") {
   const group = groupArg === "3p" ? "3p" : "gemini";
   const runPick = () => {
     const freshCurrent = getCurrentJcodeAccount();
+    const prevAcc = current ? accounts.find((a) => isSameAccount(current, a)) || null : null;
+    const freshAcc = freshCurrent ? accounts.find((a) => isSameAccount(freshCurrent, a)) || null : null;
     // Double-check: if another concurrent thread already switched away from our pre-lock account, reuse it
     if (
       doSwitch &&
-      current?.email &&
-      freshCurrent?.email &&
-      freshCurrent.email.toLowerCase() !== current.email.toLowerCase()
+      prevAcc &&
+      freshAcc &&
+      freshAcc.hash !== prevAcc.hash
     ) {
-      const freshAcc = accounts.find((a) => a.email.toLowerCase() === freshCurrent.email.toLowerCase());
-      const prevAcc = accounts.find((a) => a.email.toLowerCase() === current.email.toLowerCase());
-      if (freshAcc && !excludeSet.has(freshAcc.alias.toLowerCase())) {
+      if (!excludeSet.has(freshAcc.alias.toLowerCase())) {
         const limitsMap = loadT3UsageLimits();
         const u = getGroupUsage(limitsMap.get(freshAcc.hash), group);
         if (u.usedPercent < 99.5) {
           return {
             switched: true,
             reusedConcurrentSwitch: true,
-            from: prevAcc?.alias || "",
-            fromEmail: current.email,
+            from: prevAcc.alias,
+            fromEmail: prevAcc.email,
             account: freshAcc,
             usedPercent: u.usedPercent,
           };
@@ -588,13 +632,13 @@ if (cmd === "limits" || cmd === "usage") {
 }
 
 if (cmd === "sync") {
-  if (!current || !current.email) {
+  if (!current || (!current.email && !current.hash)) {
     console.error("No active jcode Antigravity account to sync. Run: jcode-ag <alias>");
     process.exit(1);
   }
-  const match = accounts.find((a) => a.email.toLowerCase() === current.email.toLowerCase());
+  const match = accounts.find((a) => isSameAccount(current, a));
   if (!match) {
-    console.error(`Active jcode account (${current.email}) not found in T3 Code profiles.`);
+    console.error(`Active jcode account (${current.email || current.hash}) not found in T3 Code profiles.`);
     process.exit(1);
   }
   await withSwitchLock(() => switchTo(match, { restartDaemon }));

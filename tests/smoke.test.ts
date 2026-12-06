@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = path.join(rootDir, "dist", "cli.js");
 const bridgePath = path.join(rootDir, "dist", "mcp-bridge.js");
+const switchAgPath = path.join(rootDir, "dist", "switch-ag.js");
 
 describe("jcode-t3-acp CLI", () => {
   it("prints help and version", () => {
@@ -120,7 +121,7 @@ describe("jcode-t3-acp CLI", () => {
         const timer = setTimeout(() => {
           child.kill();
           reject(new Error("ACP wrapper test timed out"));
-        }, 12000);
+        }, 20000);
 
         let buf = "";
         child.stdout.on("data", (chunk: Buffer) => {
@@ -240,6 +241,99 @@ describe("jcode-t3-acp CLI", () => {
       assert.match(statusText, /Fallback:/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("agy-shim subcommand resolves T3 profile and strips agy-shim argv", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-shim-test-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const profileTok = path.join(
+        t3Home,
+        "userdata",
+        "providers",
+        "antigravity",
+        hash,
+        "antigravity-acp",
+        "antigravity-oauth-token"
+      );
+      fs.mkdirSync(path.dirname(profileTok), { recursive: true });
+      fs.mkdirSync(jcodeHome, { recursive: true });
+      fs.writeFileSync(profileTok, JSON.stringify({ id_token_email: "demo@example.com" }), "utf8");
+      fs.writeFileSync(
+        path.join(jcodeHome, "ag-active.json"),
+        JSON.stringify({ hash, alias: "demo", email: "demo@example.com" }),
+        "utf8"
+      );
+
+      const resolved = execFileSync(process.execPath, [cliPath, "agy-shim", "--resolve-profile"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      }).trim();
+      assert.equal(
+        resolved,
+        path.join(t3Home, "userdata", "providers", "antigravity", hash)
+      );
+
+      const acpHelpRes = spawnSync(process.execPath, [cliPath, "agy-shim", "acp", "--help"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.equal(acpHelpRes.status, 0);
+      const acpHelpOut = `${acpHelpRes.stdout || ""}\n${acpHelpRes.stderr || ""}`;
+      assert.match(acpHelpOut, /Usage:/);
+      assert.doesNotMatch(acpHelpOut, /unexpected argument "agy-shim"/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("switch-ag list reads active account from ag-active.json without antigravity_oauth.json", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-switch-test-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const hashA = "1111111111111111111111111111111111111111111111111111111111111111";
+      const hashB = "2222222222222222222222222222222222222222222222222222222222222222";
+      const writeAccount = (hash: string, email: string) => {
+        const tokPath = path.join(
+          t3Home,
+          "userdata",
+          "providers",
+          "antigravity",
+          hash,
+          "antigravity-acp",
+          "antigravity-oauth-token"
+        );
+        fs.mkdirSync(path.dirname(tokPath), { recursive: true });
+        fs.writeFileSync(
+          tokPath,
+          JSON.stringify({
+            id_token_email: email,
+            token: { access_token: "at", refresh_token: "rt", expires_in: 3600 },
+          }),
+          "utf8"
+        );
+      };
+      writeAccount(hashA, "alpha@example.com");
+      writeAccount(hashB, "beta@example.com");
+      fs.mkdirSync(jcodeHome, { recursive: true });
+      fs.writeFileSync(
+        path.join(jcodeHome, "ag-active.json"),
+        JSON.stringify({ hash: hashB, alias: "beta", email: "beta@example.com" }),
+        "utf8"
+      );
+
+      const out = execFileSync(process.execPath, [switchAgPath, "list"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.match(out, /\* \[2\] beta/);
+      assert.match(out, /  \[1\] alpha/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

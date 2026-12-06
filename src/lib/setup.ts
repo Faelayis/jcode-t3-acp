@@ -43,6 +43,10 @@ export function runClear(): void {
   console.log("Refresh the J-Code provider in T3 Settings (or open a new thread) to reload models.");
 }
 
+function shQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 export function runSetup(): void {
   const runtimeBin = resolvePreferredRuntime();
   const acpEntry = distScript("cli.js");
@@ -94,18 +98,82 @@ export function runSetup(): void {
   const shimEntry = distScript("agy-shim.js");
   let shimStatus = "skipped";
   if (fs.existsSync(shimEntry)) {
-    fs.mkdirSync(path.dirname(AGY_SHIM_PATH), { recursive: true });
+    const shimDir = path.dirname(AGY_SHIM_PATH);
+    const shimBase = path.basename(AGY_SHIM_PATH);
+    fs.mkdirSync(shimDir, { recursive: true });
     if (process.platform === "win32") {
       if (path.basename(runtimeBin).toLowerCase().startsWith("bun")) {
-        execFileSync(runtimeBin, ["build", "--compile", shimEntry, "--outfile", AGY_SHIM_PATH], {
-          stdio: "pipe",
-        });
-        shimStatus = AGY_SHIM_PATH;
+        try {
+          for (const name of fs.readdirSync(shimDir)) {
+            if (name.startsWith(`${shimBase}.old`)) {
+              try {
+                fs.rmSync(path.join(shimDir, name), { force: true });
+              } catch {}
+            }
+          }
+        } catch {}
+
+        const tmpShim = `${AGY_SHIM_PATH}.tmp.${process.pid}.exe`;
+        const oldShim = `${AGY_SHIM_PATH}.old.${process.pid}`;
+        try {
+          execFileSync(runtimeBin, ["build", "--compile", shimEntry, "--outfile", tmpShim], {
+            stdio: "pipe",
+          });
+          try {
+            fs.renameSync(tmpShim, AGY_SHIM_PATH);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && fs.existsSync(AGY_SHIM_PATH)) {
+              fs.renameSync(AGY_SHIM_PATH, oldShim);
+              fs.renameSync(tmpShim, AGY_SHIM_PATH);
+              try {
+                fs.rmSync(oldShim, { force: true });
+              } catch {}
+            } else {
+              throw err;
+            }
+          }
+          shimStatus = AGY_SHIM_PATH;
+        } finally {
+          try {
+            if (fs.existsSync(tmpShim)) fs.rmSync(tmpShim, { force: true });
+          } catch {}
+        }
       } else {
         shimStatus = "skipped (bun required to compile agy-shim.exe on Windows)";
       }
     } else {
-      const wrapper = `#!/bin/sh\nexec "${runtimeBin}" "${shimEntry}" "$@"\n`;
+      const wrapper = [
+        "#!/bin/sh",
+        'AGY_TARGET="${AGY_BIN:-}"',
+        `[ -n "$AGY_TARGET" ] || AGY_TARGET=${shQuote(AGY_BIN)}`,
+        'if [ "$1" = "acp" ]; then',
+        `  PROFILE_DIR=$(${shQuote(runtimeBin)} ${shQuote(shimEntry)} --resolve-profile 2>/dev/null)`,
+        '  if [ -n "$PROFILE_DIR" ]; then',
+        "    shift",
+        "    HAS_GEMINI=0",
+        "    HAS_APPDATA=0",
+        "    HAS_SKIP=0",
+        '    for arg in "$@"; do',
+        '      case "$arg" in',
+        "        --gemini-dir|--gemini-dir=*|--gemini_dir|--gemini_dir=*) HAS_GEMINI=1 ;;",
+        "        --app-data-dir|--app-data-dir=*|--app_data_dir|--app_data_dir=*) HAS_APPDATA=1 ;;",
+        "        --dangerously-skip-permissions|--dangerously-skip-permissions=*) HAS_SKIP=1 ;;",
+        "      esac",
+        "    done",
+        "    export AGY_ACP_FORCE_FILE_STORAGE=1",
+        "    export AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        '    export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"',
+        '    if [ "$HAS_SKIP" = 0 ]; then set -- --dangerously-skip-permissions "$@"; fi',
+        '    if [ "$HAS_APPDATA" = 0 ]; then set -- --app-data-dir antigravity-acp "$@"; fi',
+        '    if [ "$HAS_GEMINI" = 0 ]; then set -- --gemini-dir "$PROFILE_DIR" "$@"; fi',
+        '    exec "$AGY_TARGET" acp "$@"',
+        "  fi",
+        "fi",
+        "export AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        'exec "$AGY_TARGET" "$@"',
+        "",
+      ].join("\n");
       const tmp = `${AGY_SHIM_PATH}.tmp.${process.pid}`;
       fs.writeFileSync(tmp, wrapper, { encoding: "utf8", mode: 0o755 });
       fs.renameSync(tmp, AGY_SHIM_PATH);

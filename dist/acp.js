@@ -44,6 +44,12 @@ const TOKENS_CONFIG_PATH = path.join(JCODE_DIR, "tokens-config.json");
 const MODEL_CATALOG_CACHE_PATH = path.join(JCODE_DIR, "acp-model-catalog-cache.json");
 const MODEL_CATALOG_CACHE_TTL_MS = Math.max(30_000, Number(process.env.JCODE_CATALOG_CACHE_TTL_MS) || 10 * 60 * 1000);
 const SWITCH_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "switch-ag.js");
+const jcodeCliEnv = {
+    ...process.env,
+    ...(!process.env.JCODE_ANTIGRAVITY_CLI && fs.existsSync(AGY_SHIM_PATH)
+        ? { JCODE_ANTIGRAVITY_CLI: AGY_SHIM_PATH }
+        : {}),
+};
 function readTokensConfig() {
     try {
         if (!fs.existsSync(TOKENS_CONFIG_PATH))
@@ -593,7 +599,7 @@ function writeCatalogCache(routes, binMtimeMs) {
 }
 function refreshCatalogCacheAsync(binMtimeMs) {
     try {
-        execFile(JCODE_BIN, ["model", "list", "--json", "--no-update"], { encoding: "utf8", timeout: 8000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        execFile(JCODE_BIN, ["model", "list", "--json", "--no-update"], { encoding: "utf8", timeout: 15000, maxBuffer: 2 * 1024 * 1024, env: jcodeCliEnv }, (err, stdout) => {
             if (err || !stdout)
                 return;
             try {
@@ -637,8 +643,9 @@ function loadCatalog(options = {}) {
         try {
             const out = execFileSync(JCODE_BIN, ["model", "list", "--json", "--no-update"], {
                 encoding: "utf8",
-                timeout: 8000,
+                timeout: 15000,
                 stdio: ["ignore", "pipe", "ignore"],
+                env: jcodeCliEnv,
             });
             const parsed = JSON.parse(out);
             routes = Array.isArray(parsed.routes) ? parsed.routes : [];
@@ -870,6 +877,7 @@ function getActiveAntigravityModelGroup() {
     return "gemini";
 }
 const inFlightPrompts = new Map();
+const pendingAgRuntimeRespawnSessions = new Set();
 const agHashByEmailCache = new Map();
 function findAgHashForEmail(email) {
     if (!email)
@@ -963,7 +971,11 @@ function tryAutoSwitchAntigravity({ group, excludeAliases = [], onlyIfFull = fal
             return null;
         const parsed = JSON.parse(out);
         if (parsed && parsed.switched) {
-            sessionAgAccount = { email: parsed.toEmail, alias: parsed.to };
+            const updated = readActiveAgAccount();
+            sessionAgAccount =
+                updated.email || updated.hash
+                    ? updated
+                    : { email: parsed.toEmail, alias: parsed.to, hash: "" };
         }
         return parsed;
     }
@@ -975,7 +987,13 @@ function isAntigravityQuotaError(errObj) {
     if (!errObj)
         return false;
     const msg = typeof errObj === "string" ? errObj : JSON.stringify(errObj);
-    return /429|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota reached/i.test(msg);
+    return /429|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota (?:reached|exceeded|exhausted)|exhausted your capacity/i.test(msg);
+}
+function isAntigravityBrokenPipeError(errObj) {
+    if (!errObj)
+        return false;
+    const msg = typeof errObj === "string" ? errObj : JSON.stringify(errObj);
+    return /ACP subprocess closed stdout|broken pipe|EPIPE|os error 32|os error 109|os error 232|pipe is being closed|pipe has been ended|stream closed/i.test(msg);
 }
 function resolveTarget(requestedValue, effort = currentEffort) {
     if (typeof requestedValue !== "string" || !requestedValue)
@@ -1553,16 +1571,29 @@ function emitChatChunk(sessionId, text) {
         },
     }) + "\n");
 }
+function isSameAgAccountState(a, b) {
+    if (!a || !b)
+        return false;
+    if (a.hash && b.hash)
+        return a.hash === b.hash;
+    if (a.email && b.email)
+        return a.email.toLowerCase() === b.email.toLowerCase();
+    return false;
+}
+function hasAgAccountIdentity(acc) {
+    return Boolean(acc && (acc.hash || acc.email));
+}
 function notifyIfAccountSwitchedExternally(msg) {
     if (!msg || msg.method !== "session/prompt" || !msg.params || !msg.params.sessionId)
         return;
     const current = readActiveAgAccount();
-    if (sessionAgAccount.email &&
-        current.email &&
-        current.email.toLowerCase() !== sessionAgAccount.email.toLowerCase()) {
-        emitChatChunk(msg.params.sessionId, `> 🔄 **Antigravity account switched:** \`${sessionAgAccount.alias}\` (${sessionAgAccount.email}) → \`${current.alias}\` (${current.email}) · **Context preserved**\n\n`);
+    if (hasAgAccountIdentity(sessionAgAccount) &&
+        hasAgAccountIdentity(current) &&
+        !isSameAgAccountState(sessionAgAccount, current)) {
+        resetAntigravityRuntimeForSwitch(msg.params.sessionId);
+        emitChatChunk(msg.params.sessionId, `> 🔄 **Antigravity account switched:** \`${sessionAgAccount.alias}\` (${sessionAgAccount.email}) → \`${current.alias}\` (${current.email}) · **New Antigravity session**\n\n`);
     }
-    if (current.email)
+    if (hasAgAccountIdentity(current))
         sessionAgAccount = current;
 }
 function handleLocalSlashCommand(msg) {
@@ -1697,7 +1728,7 @@ function handleLocalSlashCommand(msg) {
                 params: {
                     sessionId,
                     update: {
-                        sessionUpdate: "config_options_update",
+                        sessionUpdate: "config_option_update",
                         configOptions: [
                             {
                                 id: "model",
@@ -1760,6 +1791,7 @@ function handleLocalSlashCommand(msg) {
                 encoding: "utf8",
                 timeout: 15000,
                 stdio: ["ignore", "pipe", "pipe"],
+                env: jcodeCliEnv,
             }).trim();
         }
         catch (err) {
@@ -1799,6 +1831,7 @@ function handleLocalSlashCommand(msg) {
                 encoding: "utf8",
                 timeout: 15000,
                 stdio: ["ignore", "pipe", "pipe"],
+                env: jcodeCliEnv,
             }).trim();
         }
         catch (err) {
@@ -1847,11 +1880,14 @@ function handleLocalSlashCommand(msg) {
             output = (err.stderr || err.stdout || err.message || "Failed to run /ag").toString().trim();
         }
         const after = readActiveAgAccount();
-        if (after.email)
+        if (hasAgAccountIdentity(after))
             sessionAgAccount = after;
-        if (before.email && after.email && before.email.toLowerCase() !== after.email.toLowerCase()) {
-            resetAntigravityRuntimeForSwitch();
-            header = `🔄 **Switched Antigravity:** \`${before.alias}\` (${before.email}) → \`${after.alias}\` (${after.email}) · **Context preserved**\n\n`;
+        if (hasAgAccountIdentity(after) && !isSameAgAccountState(before, after)) {
+            resetAntigravityRuntimeForSwitch(sessionId);
+            const fromLabel = hasAgAccountIdentity(before)
+                ? `\`${before.alias}\`${before.email ? ` (${before.email})` : ""} → `
+                : "";
+            header = `🔄 **Switched Antigravity:** ${fromLabel}\`${after.alias}\`${after.email ? ` (${after.email})` : ""} · **New Antigravity session**\n\n`;
         }
     }
     else if (isUsage) {
@@ -1897,6 +1933,7 @@ function handleLocalSlashCommand(msg) {
                     encoding: "utf8",
                     timeout: 15000,
                     stdio: ["ignore", "pipe", "pipe"],
+                    env: jcodeCliEnv,
                 }).trim();
                 const normalized = jcodeUsage
                     .replace(/([█░]+)(\s+)(\d+)%/g, (_m, bar, sp, pctStr) => {
@@ -1966,20 +2003,31 @@ function handleLocalSlashCommand(msg) {
 }
 const extraArgs = process.argv.slice(2);
 const childEnv = {
-    ...process.env,
+    ...jcodeCliEnv,
     JCODE_T3_BRIDGE_STATE_PATH: T3_MCP_BRIDGE_STATE_PATH,
-    ...(!process.env.JCODE_ANTIGRAVITY_CLI && fs.existsSync(AGY_SHIM_PATH)
-        ? { JCODE_ANTIGRAVITY_CLI: AGY_SHIM_PATH }
-        : {}),
 };
-function resetAntigravityRuntimeForSwitch() {
-    const sessionsDir = path.join(JCODE_DIR, "antigravity-acp-sessions");
-    try {
-        if (fs.existsSync(sessionsDir)) {
-            fs.rmSync(sessionsDir, { recursive: true, force: true });
+function resetAntigravityRuntimeForSwitch(sessionId) {
+    if (typeof sessionId === "string" && sessionId) {
+        pendingAgRuntimeRespawnSessions.add(sessionId);
+        const sessionsDir = path.join(JCODE_DIR, "antigravity-acp-sessions");
+        try {
+            if (fs.existsSync(sessionsDir)) {
+                for (const entry of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+                    if (!entry.isFile() || !entry.name.endsWith(".json"))
+                        continue;
+                    const filePath = path.join(sessionsDir, entry.name);
+                    try {
+                        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+                        if (parsed?.scope?.appSessionId === sessionId) {
+                            fs.rmSync(filePath, { force: true });
+                        }
+                    }
+                    catch { }
+                }
+            }
         }
+        catch { }
     }
-    catch { }
     if (!daemonChild || !daemonChild.pid || daemonChild.killed)
         return;
     try {
@@ -1988,14 +2036,14 @@ function resetAntigravityRuntimeForSwitch() {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${daemonChild.pid} AND Name = 'agy.exe'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
-            ], { stdio: "ignore", timeout: 4000 });
+                `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${daemonChild.pid}" | Where-Object { $_.Name -in @('agy-shim.exe','agy.exe') } | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId 2>$null }`,
+            ], { stdio: "ignore", timeout: 5000 });
         }
         else {
-            execFileSync("pkill", ["-P", String(daemonChild.pid), "-f", "agy"], {
-                stdio: "ignore",
-                timeout: 3000,
-            });
+            execFileSync("sh", [
+                "-c",
+                `for p in $(pgrep -P ${daemonChild.pid} -f agy 2>/dev/null); do pkill -TERM -P "$p" 2>/dev/null || true; kill -TERM "$p" 2>/dev/null || true; done`,
+            ], { stdio: "ignore", timeout: 3000 });
         }
     }
     catch { }
@@ -2079,7 +2127,7 @@ rlIn.on("line", (line) => {
             const group = getActiveAntigravityModelGroup();
             if (group) {
                 const cur = readActiveAgAccount();
-                if (cur.email)
+                if (hasAgAccountIdentity(cur))
                     sessionAgAccount = cur;
                 const pre = tryAutoSwitchAntigravity({
                     group,
@@ -2087,8 +2135,8 @@ rlIn.on("line", (line) => {
                     onlyIfFull: true,
                 });
                 if (pre && pre.switched) {
-                    resetAntigravityRuntimeForSwitch();
-                    emitChatChunk(transformed.params.sessionId, `> 🔄 **Auto-switched Antigravity (quota full):** \`${pre.from}\` (${pre.fromEmail}) → \`${pre.to}\` (${pre.toEmail}, ${100 - pre.usedPercent}% left) · **Context preserved**\n\n`);
+                    resetAntigravityRuntimeForSwitch(transformed.params.sessionId);
+                    emitChatChunk(transformed.params.sessionId, `> 🔄 **Auto-switched Antigravity (quota full):** \`${pre.from}\` (${pre.fromEmail}) → \`${pre.to}\` (${pre.toEmail}, ${100 - pre.usedPercent}% left) · **New Antigravity session**\n\n`);
                 }
                 else if (pre && pre.reason === "all_exhausted") {
                     const fb = tryCrossProviderFallback(transformed.params.sessionId);
@@ -2102,6 +2150,7 @@ rlIn.on("line", (line) => {
                     group: getActiveAntigravityModelGroup(),
                     triedAliases: new Set([sessionAgAccount.alias].filter(Boolean)),
                     triedFallbackModels: new Set(),
+                    retriedAfterSwitch: false,
                 });
             }
             promptTurnMeta.set(transformed.id, {
@@ -2537,6 +2586,15 @@ rlOut.on("line", (line) => {
         }
         if (parsed && parsed.id !== undefined && inFlightPrompts.has(parsed.id)) {
             const entry = inFlightPrompts.get(parsed.id);
+            if (parsed.error &&
+                pendingAgRuntimeRespawnSessions.has(entry.sessionId) &&
+                !entry.retriedAfterSwitch &&
+                isAntigravityBrokenPipeError(parsed.error)) {
+                pendingAgRuntimeRespawnSessions.delete(entry.sessionId);
+                entry.retriedAfterSwitch = true;
+                child.stdin.write(JSON.stringify(entry.msg) + "\n");
+                return;
+            }
             if (parsed.error && isAntigravityQuotaError(parsed.error) && entry.group) {
                 const failover = tryAutoSwitchAntigravity({
                     group: entry.group,
@@ -2544,9 +2602,9 @@ rlOut.on("line", (line) => {
                     onlyIfFull: false,
                 });
                 if (failover && failover.switched) {
-                    resetAntigravityRuntimeForSwitch();
+                    resetAntigravityRuntimeForSwitch(entry.sessionId);
                     entry.triedAliases.add(failover.to);
-                    emitChatChunk(entry.sessionId, `> 🔄 **Auto-switched Antigravity (429 quota reached):** \`${failover.from}\` (${failover.fromEmail}) → \`${failover.to}\` (${failover.toEmail}, ${100 - failover.usedPercent}% left) · **Retrying with context preserved**\n\n`);
+                    emitChatChunk(entry.sessionId, `> 🔄 **Auto-switched Antigravity (429 quota reached):** \`${failover.from}\` (${failover.fromEmail}) → \`${failover.to}\` (${failover.toEmail}, ${100 - failover.usedPercent}% left) · **Retrying in new Antigravity session**\n\n`);
                     child.stdin.write(JSON.stringify(entry.msg) + "\n");
                     return;
                 }
@@ -2559,6 +2617,7 @@ rlOut.on("line", (line) => {
                     return;
                 }
             }
+            pendingAgRuntimeRespawnSessions.delete(entry.sessionId);
             inFlightPrompts.delete(parsed.id);
         }
         if (parsed && parsed.id !== undefined && promptTurnMeta.has(parsed.id)) {

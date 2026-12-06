@@ -47,6 +47,7 @@ if (cmd === "mcp-bridge") {
     await import("./mcp-bridge.js");
 }
 else if (cmd === "agy-shim") {
+    process.argv.splice(2, 1);
     await import("./agy-shim.js");
 }
 else if (cmd === "switch-ag") {

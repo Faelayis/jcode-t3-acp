@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { AGY_BIN, JCODE_DIR, T3_DIR } from "./lib/paths.js";
@@ -71,39 +71,68 @@ function resolveActiveProfileDir(): string | null {
 }
 
 const args = process.argv.slice(2);
+if (args[0] === "--resolve-profile") {
+  const dir = resolveActiveProfileDir();
+  if (dir) process.stdout.write(`${dir}\n`);
+  process.exit(0);
+}
+
 let finalArgs = args;
+const env: NodeJS.ProcessEnv = {
+  ...process.env,
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+};
 
 if (args[0] === "acp") {
   const profileDir = resolveActiveProfileDir();
   if (profileDir) {
     const rest = args.slice(1);
+    const hasFlag = (...names: string[]) =>
+      rest.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)));
     const injected: string[] = ["acp"];
-    if (!rest.includes("--gemini-dir") && !rest.includes("--gemini_dir")) {
+    if (!hasFlag("--gemini-dir", "--gemini_dir")) {
       injected.push("--gemini-dir", profileDir);
     }
-    if (!rest.includes("--app-data-dir") && !rest.includes("--app_data_dir")) {
+    if (!hasFlag("--app-data-dir", "--app_data_dir")) {
       injected.push("--app-data-dir", "antigravity-acp");
     }
-    if (!rest.includes("--dangerously-skip-permissions")) {
+    if (!hasFlag("--dangerously-skip-permissions")) {
       injected.push("--dangerously-skip-permissions");
     }
     finalArgs = [...injected, ...rest];
+    env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+    env.SSH_CONNECTION = process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0";
   }
 }
 
-const res = spawnSync(AGY_BIN, finalArgs, {
+const child = spawn(AGY_BIN, finalArgs, {
   stdio: "inherit",
-  env: {
-    ...process.env,
-    AGY_ACP_FORCE_FILE_STORAGE: "1",
-    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    SSH_CONNECTION: process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
-  },
+  env,
 });
 
-if (res.error) {
-  process.stderr.write(`agy-shim failed to launch ${AGY_BIN}: ${res.error.message}\n`);
-  process.exit(1);
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    if (!child.killed) {
+      try {
+        child.kill(sig);
+      } catch {}
+    }
+  });
 }
 
-process.exit(res.status ?? 1);
+child.on("error", (err) => {
+  process.stderr.write(`agy-shim failed to launch ${AGY_BIN}: ${err.message}\n`);
+  process.exit(1);
+});
+
+child.on("exit", (code, signal) => {
+  if (signal) {
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(1);
+    }
+  } else {
+    process.exit(code ?? 1);
+  }
+});
