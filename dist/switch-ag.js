@@ -15,6 +15,7 @@ const JCODE_DIR = process.env.JCODE_HOME || path.join(HOME_DIR, ".jcode");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
 const JCODE_OAUTH_BAK = path.join(JCODE_DIR, "antigravity_oauth.bak");
 const JCODE_OAUTH_LOCK = path.join(JCODE_DIR, "antigravity_oauth.switch.lock");
+const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
 function resolveDefaultBin(winPath, unixCandidates) {
     if (process.platform === "win32")
         return winPath;
@@ -442,6 +443,15 @@ function switchTo(account, { restartDaemon = false, quiet = false } = {}) {
     const tmpPath = `${JCODE_OAUTH_PATH}.tmp.${process.pid}`;
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmpPath, JCODE_OAUTH_PATH);
+    const activePayload = {
+        hash: account.hash,
+        alias: account.alias,
+        email: account.email,
+        updatedAt: Date.now(),
+    };
+    const tmpActive = `${AG_ACTIVE_PATH}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpActive, JSON.stringify(activePayload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpActive, AG_ACTIVE_PATH);
     if (restartDaemon) {
         try {
             execFileSync(JCODE_BIN, ["server", "stop", "--no-update"], {

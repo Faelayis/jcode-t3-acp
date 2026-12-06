@@ -27,6 +27,7 @@ export const AGY_BIN = process.env.AGY_BIN ||
         "/usr/local/bin/agy",
         "agy",
     ]);
+export const AGY_SHIM_PATH = path.join(JCODE_DIR, "bin", process.platform === "win32" ? "agy-shim.exe" : "agy-shim");
 export function resolvePreferredRuntime() {
     const isWin = process.platform === "win32";
     const exe = isWin ? "bun.exe" : "bun";

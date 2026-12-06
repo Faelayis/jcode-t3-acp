@@ -29,6 +29,12 @@ const JCODE_BIN =
   ]);
 const JCODE_DIR = process.env.JCODE_HOME || path.join(HOME_DIR, ".jcode");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
+const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
+const AGY_SHIM_PATH = path.join(
+  JCODE_DIR,
+  "bin",
+  process.platform === "win32" ? "agy-shim.exe" : "agy-shim"
+);
 const INSTANCE_ID = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 const ISOLATED_SOCKET_ENABLED =
   process.env.JCODE_SHARED_DAEMON !== "1" && !process.argv.slice(2).includes("--socket");
@@ -163,13 +169,19 @@ function resolveDynamicEmailAlias(email) {
 
 function readActiveAgAccount() {
   try {
-    if (!fs.existsSync(JCODE_OAUTH_PATH)) return { email: "", alias: "none" };
+    if (fs.existsSync(AG_ACTIVE_PATH)) {
+      const active = JSON.parse(fs.readFileSync(AG_ACTIVE_PATH, "utf8"));
+      const email = (active.email || "").trim();
+      const alias = (active.alias || "").trim() || resolveDynamicEmailAlias(email);
+      if (email || active.hash) return { email, alias, hash: active.hash || "" };
+    }
+    if (!fs.existsSync(JCODE_OAUTH_PATH)) return { email: "", alias: "none", hash: "" };
     const parsed = JSON.parse(fs.readFileSync(JCODE_OAUTH_PATH, "utf8"));
     const email = (parsed.email || "").trim();
     const alias = resolveDynamicEmailAlias(email);
-    return { email, alias };
+    return { email, alias, hash: "" };
   } catch {
-    return { email: "", alias: "unknown" };
+    return { email: "", alias: "unknown", hash: "" };
   }
 }
 const PROJECT_SKILL_SUBDIRS = [
@@ -1809,6 +1821,7 @@ function handleLocalSlashCommand(msg) {
     const after = readActiveAgAccount();
     if (after.email) sessionAgAccount = after;
     if (before.email && after.email && before.email.toLowerCase() !== after.email.toLowerCase()) {
+      resetAntigravityRuntimeForSwitch();
       header = `🔄 **Switched Antigravity:** \`${before.alias}\` (${before.email}) → \`${after.alias}\` (${after.email}) · **Context preserved**\n\n`;
     }
   } else if (isUsage) {
@@ -1926,7 +1939,39 @@ const extraArgs = process.argv.slice(2);
 const childEnv = {
   ...process.env,
   JCODE_T3_BRIDGE_STATE_PATH: T3_MCP_BRIDGE_STATE_PATH,
+  ...(!process.env.JCODE_ANTIGRAVITY_CLI && fs.existsSync(AGY_SHIM_PATH)
+    ? { JCODE_ANTIGRAVITY_CLI: AGY_SHIM_PATH }
+    : {}),
 };
+
+function resetAntigravityRuntimeForSwitch() {
+  const sessionsDir = path.join(JCODE_DIR, "antigravity-acp-sessions");
+  try {
+    if (fs.existsSync(sessionsDir)) {
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  } catch {}
+  if (!daemonChild || !daemonChild.pid || daemonChild.killed) return;
+  try {
+    if (process.platform === "win32") {
+      execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${daemonChild.pid} AND Name = 'agy.exe'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ],
+        { stdio: "ignore", timeout: 4000 }
+      );
+    } else {
+      execFileSync("pkill", ["-P", String(daemonChild.pid), "-f", "agy"], {
+        stdio: "ignore",
+        timeout: 3000,
+      });
+    }
+  } catch {}
+}
 
 let daemonChild = null;
 if (ISOLATED_SOCKET_ENABLED && PRIVATE_SOCKET_PATH) {
@@ -2013,6 +2058,7 @@ rlIn.on("line", (line) => {
           onlyIfFull: true,
         });
         if (pre && pre.switched) {
+          resetAntigravityRuntimeForSwitch();
           emitChatChunk(
             transformed.params.sessionId,
             `> 🔄 **Auto-switched Antigravity (quota full):** \`${pre.from}\` (${pre.fromEmail}) → \`${pre.to}\` (${pre.toEmail}, ${100 - pre.usedPercent}% left) · **Context preserved**\n\n`
@@ -2463,6 +2509,7 @@ rlOut.on("line", (line) => {
           onlyIfFull: false,
         });
         if (failover && failover.switched) {
+          resetAntigravityRuntimeForSwitch();
           entry.triedAliases.add(failover.to);
           emitChatChunk(
             entry.sessionId,

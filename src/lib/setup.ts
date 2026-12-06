@@ -1,7 +1,8 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { JCODE_BIN, JCODE_DIR, T3_DIR, resolvePreferredRuntime } from "./paths.js";
+import { AGY_BIN, AGY_SHIM_PATH, JCODE_BIN, JCODE_DIR, T3_DIR, resolvePreferredRuntime } from "./paths.js";
 
 function distScript(name: string): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", name);
@@ -89,13 +90,37 @@ export function runSetup(): void {
   mcpConfig.servers = servers;
   writeJsonAtomic(mcpPath, mcpConfig);
 
-  // 3. Clear T3 & wrapper model caches so T3 re-probes cleanly
+  // 3. Install JCODE_ANTIGRAVITY_CLI shim for jcode >= 1.4.0 multi-account support
+  const shimEntry = distScript("agy-shim.js");
+  let shimStatus = "skipped";
+  if (fs.existsSync(shimEntry)) {
+    fs.mkdirSync(path.dirname(AGY_SHIM_PATH), { recursive: true });
+    if (process.platform === "win32") {
+      if (path.basename(runtimeBin).toLowerCase().startsWith("bun")) {
+        execFileSync(runtimeBin, ["build", "--compile", shimEntry, "--outfile", AGY_SHIM_PATH], {
+          stdio: "pipe",
+        });
+        shimStatus = AGY_SHIM_PATH;
+      } else {
+        shimStatus = "skipped (bun required to compile agy-shim.exe on Windows)";
+      }
+    } else {
+      const wrapper = `#!/bin/sh\nexec "${runtimeBin}" "${shimEntry}" "$@"\n`;
+      const tmp = `${AGY_SHIM_PATH}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, wrapper, { encoding: "utf8", mode: 0o755 });
+      fs.renameSync(tmp, AGY_SHIM_PATH);
+      shimStatus = AGY_SHIM_PATH;
+    }
+  }
+
+  // 4. Clear T3 & wrapper model caches so T3 re-probes cleanly
   clearModelCaches();
 
   console.log("Configured J-Code ACP for T3 Code:");
   console.log(`  Runtime:     ${runtimeBin}`);
   console.log(`  T3 settings: ${t3SettingsPath}`);
   console.log(`  J-Code MCP:  ${mcpPath}`);
+  console.log(`  AGY Shim:    ${shimStatus}`);
   console.log("Refresh the J-Code provider in T3 Settings (or open a new thread).");
 }
 
@@ -108,6 +133,8 @@ export function runDoctor(): void {
     ["Runtime", `${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`} (${process.execPath})`],
     ["Preferred Runtime", resolvePreferredRuntime()],
     ["JCODE_BIN", `${JCODE_BIN} (${fs.existsSync(JCODE_BIN) ? "found" : "on PATH / check"})`],
+    ["AGY_BIN", `${AGY_BIN} (${fs.existsSync(AGY_BIN) ? "found" : "on PATH / check"})`],
+    ["AGY_SHIM", `${AGY_SHIM_PATH} (${fs.existsSync(AGY_SHIM_PATH) ? "installed" : "missing — run setup"})`],
     ["T3_DIR", `${T3_DIR} (${fs.existsSync(T3_DIR) ? "exists" : "missing"})`],
     ["T3 settings.json", fs.existsSync(t3SettingsPath) ? "exists" : "missing"],
     ["J-Code mcp.json", fs.existsSync(mcpPath) ? "exists" : "missing"],

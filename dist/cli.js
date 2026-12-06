@@ -17,6 +17,7 @@ Usage:
   jcode-t3-acp doctor       Check runtime, binaries, and config paths
   jcode-t3-acp mcp-bridge   Run T3 Code HTTP->stdio MCP bridge
   jcode-t3-acp switch-ag    Run Antigravity account switcher (pass args through)
+  jcode-t3-acp agy-shim     Run T3-isolated agy CLI shim (used via JCODE_ANTIGRAVITY_CLI)
   jcode-t3-acp --version    Print package version
   jcode-t3-acp --help       Show this help`);
 }
@@ -44,6 +45,9 @@ if (cmd === "doctor") {
 }
 if (cmd === "mcp-bridge") {
     await import("./mcp-bridge.js");
+}
+else if (cmd === "agy-shim") {
+    await import("./agy-shim.js");
 }
 else if (cmd === "switch-ag") {
     const res = spawnSync(process.execPath, [path.join(__dir, "switch-ag.js"), ...args.slice(1)], {
