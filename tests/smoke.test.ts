@@ -120,9 +120,12 @@ describe("jcode-t3-acp CLI", () => {
       });
 
       let sessionResp: Record<string, unknown> | undefined;
+      let sessionId: string | undefined;
       let commandsUpdate: Array<{ name: string; description?: string }> | undefined;
       let statusText = "";
       let statusDone = false;
+      let versionText = "";
+      let versionDone = false;
 
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -150,6 +153,7 @@ describe("jcode-t3-acp CLI", () => {
             } else if (msg.id === 2) {
               sessionResp = msg;
               const sid = (msg.result as { sessionId?: string })?.sessionId;
+              sessionId = sid;
               if (sid) {
                 child.stdin.write(
                   JSON.stringify({
@@ -162,16 +166,31 @@ describe("jcode-t3-acp CLI", () => {
               }
             } else if (msg.id === 3) {
               statusDone = true;
+              if (sessionId) {
+                child.stdin.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 4,
+                    method: "session/prompt",
+                    params: { sessionId, prompt: [{ type: "text", text: "/version" }] },
+                  }) + "\n"
+                );
+              }
+            } else if (msg.id === 4) {
+              versionDone = true;
             } else if (msg.method === "session/update") {
               const upd = (msg.params as { update?: Record<string, unknown> })?.update;
               if (upd?.sessionUpdate === "available_commands_update") {
                 commandsUpdate = upd.availableCommands as Array<{ name: string; description?: string }>;
               } else if (upd?.sessionUpdate === "agent_message_chunk") {
                 const text = (upd.content as { text?: string })?.text;
-                if (typeof text === "string") statusText += text;
+                if (typeof text === "string") {
+                  if (!statusDone) statusText += text;
+                  else versionText += text;
+                }
               }
             }
-            if (sessionResp && commandsUpdate && statusDone) {
+            if (sessionResp && commandsUpdate && statusDone && versionDone) {
               clearTimeout(timer);
               child.stdin.end();
               child.kill();
@@ -246,6 +265,11 @@ describe("jcode-t3-acp CLI", () => {
       assert.match(statusText, /Effort:\s+Medium/);
       assert.match(statusText, /4 project/);
       assert.match(statusText, /Fallback:/);
+      assert.ok(
+        versionText.includes(`jcode-t3-acp v${expectedVersion}`),
+        `expected wrapper version in /version output, got: ${versionText}`
+      );
+      assert.match(versionText, /jcode v\d+\.\d+\.\d+/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -957,6 +981,16 @@ rl.on("close", () => process.exit(0));
       });
 
       assert.ok(statusDone);
+      const agentInfo = (initResp?.result as { agentInfo?: { name?: string; version?: string } })?.agentInfo;
+      assert.equal(agentInfo?.name, "jcode");
+      assert.ok(
+        agentInfo?.version?.startsWith(`${expectedVersion}+jcode.`),
+        `expected combined agentInfo.version starting with ${expectedVersion}+jcode., got: ${agentInfo?.version}`
+      );
+      assert.match(
+        agentInfo?.version || "",
+        new RegExp(`^${expectedVersion.replace(/\./g, "\\.")}\\+jcode\\.\\d+\\.\\d+\\.\\d+`)
+      );
       const mcpCaps = (initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } })
         ?.agentCapabilities?.mcpCapabilities;
       assert.equal(mcpCaps?.http, true);

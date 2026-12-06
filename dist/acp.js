@@ -9,6 +9,8 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { findHeaderIgnoreCase, mergeHeadersCaseInsensitive, parseAcpMcpServers, } from "./lib/mcp-state.js";
+import { getPackageVersion } from "./lib/paths.js";
+const PACKAGE_VERSION = getPackageVersion();
 const HOME_DIR = os.homedir();
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(HOME_DIR, "AppData", "Local");
 const APPDATA = process.env.APPDATA || path.join(HOME_DIR, "AppData", "Roaming");
@@ -526,7 +528,7 @@ const EXTRA_SLASH_COMMANDS = [
     },
     {
         name: "version",
-        description: "Show jcode CLI version (0 tokens)",
+        description: "Show jcode-t3-acp and jcode CLI versions (0 tokens)",
     },
     {
         name: "tokens",
@@ -1465,6 +1467,16 @@ function emitAvailableCommandsUpdate(sessionId, sessionCwd = currentSessionCwd) 
     }) + "\n");
     return availableCommands;
 }
+function formatCombinedAgentVersion(jcodeVersion) {
+    const pkgVer = PACKAGE_VERSION;
+    const raw = typeof jcodeVersion === "string" ? jcodeVersion.trim() : "";
+    if (!raw)
+        return pkgVer;
+    if (raw.startsWith(`${pkgVer}+jcode.`))
+        return raw;
+    const cleaned = raw.replace(/^v(?=\d)/i, "").replace(/\s+/g, "-");
+    return cleaned ? `${pkgVer}+jcode.${cleaned}` : pkgVer;
+}
 function transformOutbound(msg) {
     if (!msg || typeof msg !== "object")
         return msg;
@@ -1475,6 +1487,13 @@ function transformOutbound(msg) {
         }
         let changed = false;
         const nextResult = { ...msg.result };
+        if (nextResult.agentInfo && typeof nextResult.agentInfo === "object") {
+            nextResult.agentInfo = {
+                ...nextResult.agentInfo,
+                version: formatCombinedAgentVersion(nextResult.agentInfo.version),
+            };
+            changed = true;
+        }
         if (nextResult.agentCapabilities && typeof nextResult.agentCapabilities === "object") {
             const prevMcpCaps = nextResult.agentCapabilities.mcpCapabilities &&
                 typeof nextResult.agentCapabilities.mcpCapabilities === "object"
@@ -1911,6 +1930,9 @@ function handleLocalSlashCommand(msg) {
         }
         catch (err) {
             output = (err.stdout || err.stderr || err.message || `Failed to run jcode ${cliArgs.join(" ")}`).toString().trim();
+        }
+        if (isVersion) {
+            output = `jcode-t3-acp v${PACKAGE_VERSION}\n${output}`;
         }
     }
     else if (isFallback) {
