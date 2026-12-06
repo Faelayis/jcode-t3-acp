@@ -29,11 +29,14 @@ export const AGY_BIN = process.env.AGY_BIN ||
         "agy",
     ]);
 export const AGY_SHIM_PATH = path.join(JCODE_DIR, "bin", process.platform === "win32" ? "agy-shim.exe" : "agy-shim");
-export function resolvePreferredRuntime() {
+/** Resolve the Bun executable path if installed, or null when unavailable. */
+export function resolveBunBin() {
     const isWin = process.platform === "win32";
     const exe = isWin ? "bun.exe" : "bun";
+    const bunInstallDir = process.env.BUN_INSTALL?.trim() || path.join(HOME_DIR, ".bun");
     const candidates = [
         process.env.BUN_BIN,
+        path.join(bunInstallDir, "bin", exe),
         path.join(HOME_DIR, ".bun", "bin", exe),
         ...(isWin ? [] : ["/usr/local/bin/bun", "/usr/bin/bun"]),
         ...(process.env.PATH || "")
@@ -45,7 +48,10 @@ export function resolvePreferredRuntime() {
         if (candidate && fs.existsSync(candidate))
             return candidate;
     }
-    return process.execPath;
+    return null;
+}
+export function resolvePreferredRuntime() {
+    return resolveBunBin() || process.execPath;
 }
 let cachedPackageVersion;
 /** Read and cache the package version from package.json. */

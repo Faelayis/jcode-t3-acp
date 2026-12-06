@@ -19,6 +19,7 @@ describe("jcode-t3-acp CLI", () => {
   it("prints help and version", () => {
     const help = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
     assert.match(help, /jcode-t3-acp/);
+    assert.match(help, /\bupdate\b/);
     const ver = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" }).trim();
     assert.match(ver, /^\d+\.\d+\.\d+/);
     assert.equal(ver, expectedVersion);
@@ -1019,6 +1020,119 @@ rl.on("close", () => process.exit(0));
         ["extra-http"]
       );
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("update subcommand resolves remote SHA, detects lockfile status in --check, and clears only jcode-t3-acp Bun cache", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-update-test-"));
+    let remoteSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const server = http.createServer((req, res) => {
+      if (req.url === "/commits/main") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end(`${remoteSha}\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    const runCheckAsync = (envOverrides: NodeJS.ProcessEnv) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [cliPath, "update", "--check", "--bun"], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, ...envOverrides },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        child.on("error", reject);
+        child.on("close", (status) => {
+          resolve({ status, stdout, stderr });
+        });
+      });
+
+    try {
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const apiUrl = `http://127.0.0.1:${address.port}/commits`;
+
+      const tmpBun = path.join(tmpRoot, "bun");
+      const tmpGlobal = path.join(tmpBun, "install", "global");
+      const tmpPkgDir = path.join(tmpGlobal, "node_modules", "jcode-t3-acp");
+      const tmpCache = path.join(tmpBun, "install", "cache");
+      const jcodeCacheEntry = path.join(tmpCache, "@GH@Faelayis-jcode-t3-acp-37e2ff6@@@1");
+      const otherCacheEntry = path.join(tmpCache, "@GH@other-repo-1234567@@@1");
+
+      fs.mkdirSync(tmpPkgDir, { recursive: true });
+      fs.mkdirSync(jcodeCacheEntry, { recursive: true });
+      fs.mkdirSync(otherCacheEntry, { recursive: true });
+      fs.writeFileSync(path.join(jcodeCacheEntry, "index.js"), "// cached\n", "utf8");
+      fs.writeFileSync(path.join(otherCacheEntry, "index.js"), "// keep\n", "utf8");
+      fs.writeFileSync(
+        path.join(tmpPkgDir, "package.json"),
+        JSON.stringify({ name: "jcode-t3-acp", version: "0.4.0" }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(tmpGlobal, "bun.lock"),
+        `{\n  "packages": {\n    "jcode-t3-acp": ["jcode-t3-acp@github:Faelayis/jcode-t3-acp#37e2ff6", {}, "Faelayis-jcode-t3-acp-37e2ff6", "sha512-test"]\n  }\n}\n`,
+        "utf8"
+      );
+
+      const envOverrides: NodeJS.ProcessEnv = {
+        BUN_INSTALL: tmpBun,
+        BUN_INSTALL_CACHE_DIR: tmpCache,
+        JCODE_UPDATE_API_URL: apiUrl,
+        JCODE_UPDATE_NO_GIT: "1",
+      };
+
+      const outOutdated = await runCheckAsync(envOverrides);
+      assert.equal(outOutdated.status, 0, outOutdated.stderr);
+      assert.match(outOutdated.stdout, /Update available/);
+      assert.match(outOutdated.stdout, /37e2ff6/);
+      assert.match(outOutdated.stdout, /aaaaaaa/);
+      assert.equal(fs.existsSync(jcodeCacheEntry), true);
+      assert.equal(fs.existsSync(otherCacheEntry), true);
+
+      remoteSha = "37e2ff6a83a7af6f77ac81a7f44280b48c65e940";
+      const outCurrent = await runCheckAsync(envOverrides);
+      assert.equal(outCurrent.status, 0, outCurrent.stderr);
+      assert.match(outCurrent.stdout, /Up to date/);
+
+      const { clearBunPackageCache, getInstalledBunCommitSha, parseUpdateArgs } = await import(
+        "../dist/lib/update.js"
+      );
+      assert.equal(getInstalledBunCommitSha(tmpBun), "37e2ff6");
+
+      const removed = clearBunPackageCache(tmpCache);
+      assert.deepEqual(removed, ["@GH@Faelayis-jcode-t3-acp-37e2ff6@@@1"]);
+      assert.equal(fs.existsSync(jcodeCacheEntry), false);
+      assert.equal(fs.existsSync(otherCacheEntry), true);
+
+      const parsed = parseUpdateArgs(["--check", "--force", "--no-setup", "--ref=dev"]);
+      assert.equal(parsed.error, undefined);
+      assert.deepEqual(parsed.options, {
+        check: true,
+        force: true,
+        noSetup: true,
+        manager: null,
+        ref: "dev",
+        help: false,
+      });
+
+      const invalid = parseUpdateArgs(["--unknown-flag"]);
+      assert.match(invalid.error || "", /Unknown option: --unknown-flag/);
+    } finally {
+      server.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });

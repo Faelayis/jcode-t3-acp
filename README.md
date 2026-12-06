@@ -32,10 +32,18 @@ jcode-t3-acp doctor
 ## Update
 
 ```bash
-# Force reinstall latest commit from GitHub (Bun)
-bun add -g --force github:Faelayis/jcode-t3-acp && jcode-t3-acp setup
+jcode-t3-acp update
+```
 
-# Or with npm
+Resolves the latest `main` commit SHA directly from GitHub, removes cached `jcode-t3-acp` snapshots from Bun's cache without clearing unrelated packages, reinstalls that exact commit with `--no-cache --force`, and re-runs `setup` (supports `--check`, `--force`, `--no-setup`, `--bun`, `--npm`, `--ref=<ref>`).
+
+Manual fallback:
+
+```bash
+# Bun (run `bun pm cache rm` first if Bun still serves a stale snapshot)
+bun remove -g jcode-t3-acp && bun add -g --no-cache --force github:Faelayis/jcode-t3-acp#main && jcode-t3-acp setup
+
+# npm
 npm install -g --force github:Faelayis/jcode-t3-acp && jcode-t3-acp setup
 ```
 
@@ -43,6 +51,7 @@ npm install -g --force github:Faelayis/jcode-t3-acp && jcode-t3-acp setup
 
 - `jcode-t3-acp` — ACP wrapper over stdio (default)
   - `setup` — wire T3 settings, `~/.jcode/mcp.json`, `agy-shim`, and clear model caches
+  - `update` — pull latest commit from GitHub bypassing Bun cache and re-run `setup`
   - `clear` — clear `~/.jcode/acp-model-catalog-cache.json` and `~/.t3/caches/jcode.json`
   - `doctor` — check runtime, `jcode`, `agy`, `agy-shim`, and config paths
   - `mcp-bridge` — run the T3 Code HTTP→stdio MCP bridge
