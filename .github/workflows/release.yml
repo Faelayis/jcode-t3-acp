@@ -1,0 +1,197 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_type:
+        description: "Version bump type"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - prerelease
+          - none
+      dist_tag:
+        description: "npm dist-tag"
+        required: true
+        default: "latest"
+        type: choice
+        options:
+          - latest
+          - beta
+          - next
+      publish_npm:
+        description: "Publish package to npm"
+        required: true
+        default: true
+        type: boolean
+      dry_run:
+        description: "Dry run (skip git push, GitHub Release, and real npm publish)"
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run full verification suite
+        run: bun run check
+
+      - name: Resolve version and generate changelog
+        id: release_meta
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            pkg_ver="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);')"
+            if [ "$pkg_ver" != "$version" ]; then
+              echo "Tag version ($version) does not match package.json version ($pkg_ver)" >&2
+              exit 1
+            fi
+            bun scripts/generate-changelog.ts \
+              --version="$version" \
+              --to="$tag" \
+              --output=release_notes.md \
+              --repo="${{ github.repository }}"
+          else
+            version_type="${{ inputs.version_type }}"
+            if [ "$version_type" = "none" ]; then
+              version="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);')"
+              tag="v${version}"
+              bun scripts/generate-changelog.ts \
+                --version="$version" \
+                --output=release_notes.md \
+                --repo="${{ github.repository }}"
+            else
+              version="$(bun scripts/bump-version.ts "$version_type")"
+              tag="v${version}"
+              bun scripts/generate-changelog.ts \
+                --version="$version" \
+                --output=release_notes.md \
+                --changelog=CHANGELOG.md \
+                --repo="${{ github.repository }}"
+              bun fmt package.json CHANGELOG.md
+            fi
+          fi
+
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          dist_tag="${{ inputs.dist_tag || 'latest' }}"
+          if [ "$is_prerelease" = "true" ] && [ "$dist_tag" = "latest" ]; then
+            dist_tag="beta"
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "npm_tag=$dist_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build clean distribution and pack tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run clean
+          bun run build
+          mkdir -p release-artifacts
+          npm pack --pack-destination release-artifacts
+          ls -lh release-artifacts
+
+      - name: Commit release bump and push tag
+        if: github.event_name == 'workflow_dispatch' && inputs.version_type != 'none' && !inputs.dry_run
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json CHANGELOG.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${{ steps.release_meta.outputs.tag }}"
+          fi
+          git tag -a "${{ steps.release_meta.outputs.tag }}" -m "${{ steps.release_meta.outputs.tag }}"
+          git push origin HEAD:"${{ github.ref_name }}" --follow-tags
+
+      - name: Publish to npm
+        if: github.event_name == 'push' || inputs.publish_npm
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm_tag="${{ steps.release_meta.outputs.npm_tag }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            npm publish --dry-run --access public --tag "$npm_tag"
+            exit 0
+          fi
+
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            NODE_AUTH_TOKEN="$NPM_TOKEN" npm publish --provenance --access public --tag "$npm_tag"
+          else
+            # Remove empty _authToken placeholder written by setup-node so npm uses GitHub OIDC Trusted Publishing
+            if [ -f "$HOME/.npmrc" ]; then
+              sed -i '/_authToken=/d' "$HOME/.npmrc"
+            fi
+            npm publish --provenance --access public --tag "$npm_tag"
+          fi
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' || !inputs.dry_run
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.tag }}
+          body_path: release_notes.md
+          prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
+          files: release-artifacts/*.tgz

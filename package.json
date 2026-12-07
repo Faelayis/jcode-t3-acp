@@ -36,7 +36,7 @@
     "typecheck": "tsc --noEmit",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "test": "node --test tests/smoke.test.ts tests/setup-and-update.test.ts",
+    "test": "node --test tests/smoke.test.ts tests/setup-and-update.test.ts tests/scripts.test.ts",
     "test:bun": "bun test tests",
     "check": "bun run format:check && bun run typecheck && bun run build && bun run test:bun && npm test",
     "changelog": "bun scripts/generate-changelog.ts --changelog=CHANGELOG.md",
