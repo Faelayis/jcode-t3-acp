@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -37,11 +38,19 @@ describe("jcode-t3-acp CLI", () => {
       const jcodeHome = path.join(tmpRoot, "jcode");
       const t3Home = path.join(tmpRoot, "t3");
       const jcodeCache = path.join(jcodeHome, "acp-model-catalog-cache.json");
+      const mdevCache = path.join(jcodeHome, "models-dev-names-cache.json");
       const t3Cache = path.join(t3Home, "caches", "jcode.json");
+      const t3OptsCache = path.join(
+        t3Home,
+        "caches",
+        "acp-model-options-cba41e718b9d5ccf730046fde38974406c54e3b735bc99c9fc9244e515b71dd4.json"
+      );
       fs.mkdirSync(path.dirname(jcodeCache), { recursive: true });
       fs.mkdirSync(path.dirname(t3Cache), { recursive: true });
       fs.writeFileSync(jcodeCache, "{}\n", "utf8");
+      fs.writeFileSync(mdevCache, "{}\n", "utf8");
       fs.writeFileSync(t3Cache, "{}\n", "utf8");
+      fs.writeFileSync(t3OptsCache, "{}\n", "utf8");
 
       const out = execFileSync(process.execPath, [cliPath, "clear"], {
         encoding: "utf8",
@@ -49,7 +58,9 @@ describe("jcode-t3-acp CLI", () => {
       });
       assert.match(out, /Cleared model caches/);
       assert.equal(fs.existsSync(jcodeCache), false);
+      assert.equal(fs.existsSync(mdevCache), false);
       assert.equal(fs.existsSync(t3Cache), false);
+      assert.equal(fs.existsSync(t3OptsCache), false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -230,8 +241,16 @@ describe("jcode-t3-acp CLI", () => {
       if (g4Model) {
         assert.equal(g4Model.name, "Gemini 4 Hydrogen (AG)");
       }
+      const glm54 = availableModels.find((m) => m.modelId === "opencode-go/glm-5.4");
+      if (glm54) {
+        assert.equal(glm54.name, "GLM-5.4 (OC Go)");
+      }
+      const gpt6Luna = availableModels.find((m) => m.modelId === "openai/gpt-6-luna");
+      if (gpt6Luna) {
+        assert.equal(gpt6Luna.name, "GPT-6 Luna (OAI)");
+      }
       for (const m of availableModels) {
-        assert.match(m.name, /^[A-Z0-9]/, `expected capitalized model display name, got "${m.name}"`);
+        assert.match(m.name, /^(?:[A-Z0-9]|o\d)/, `expected capitalized model display name, got "${m.name}"`);
         assert.ok(!m.name.includes("_"), `unexpected raw underscore in model display name "${m.name}"`);
       }
       const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
@@ -249,9 +268,10 @@ describe("jcode-t3-acp CLI", () => {
 
       assert.ok(commandsUpdate, "expected available_commands_update");
       const names = new Set(commandsUpdate.map((c) => c.name));
-      for (const cmd of ["status", "help", "reload", "clear", "skills", "provider", "ag", "usage", "fallback"]) {
+      for (const cmd of ["status", "help", "reload", "clear", "skills", "provider", "ag", "usage"]) {
         assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
       }
+      assert.equal(names.has("fallback"), false, "expected /fallback to be removed");
       for (const skill of ["$demo-agent", "$demo-cmd", "$demo-cursor", "$demo-opencode"]) {
         assert.ok(names.has(skill), `expected ${skill} in availableCommands`);
       }
@@ -265,7 +285,8 @@ describe("jcode-t3-acp CLI", () => {
       }
       assert.match(statusText, /Effort:\s+Medium/);
       assert.match(statusText, /4 project/);
-      assert.match(statusText, /Fallback:/);
+      assert.match(statusText, /Account Source:/);
+      assert.doesNotMatch(statusText, /Fallback:/);
       assert.ok(
         versionText.includes(`jcode-t3-acp v${expectedVersion}`),
         `expected wrapper version in /version output, got: ${versionText}`
@@ -1297,6 +1318,651 @@ rl.on("close", () => process.exit(0));
         });
       });
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("model-names resolves 3 layers (local caches, models.dev mock cache, dynamic token casing)", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-mnames-test-"));
+    const jcodeHome = path.join(tmpRoot, "jcode");
+    const t3Home = path.join(tmpRoot, "t3");
+
+    const mockModelsDev = {
+      "zhipuai/glm-5.4": { id: "zhipuai/glm-5.4", name: "GLM-5.4" },
+      "zhipuai/glm-5.3-flash": { id: "zhipuai/glm-5.3-flash", name: "GLM-5.3-Flash" },
+      "deepseek/deepseek-v4-pro": { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro" },
+      "openai/gpt-6-luna": { id: "openai/gpt-6-luna", name: "GPT-6 Luna" },
+      "minimax/MiniMax-M4": { id: "minimax/MiniMax-M4", name: "MiniMax-M4" },
+      "xiaomi/mimo-v2.6-pro": { id: "xiaomi/mimo-v2.6-pro", name: "MiMo-V2.6-Pro" },
+      "alibaba/qwen3.8-flash": { id: "alibaba/qwen3.8-flash", name: "Qwen3.8 Flash" },
+      "moonshotai/kimi-k3.1-pro": { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
+      "anthropic/claude-opus-4-6": { id: "anthropic/claude-opus-4-6", name: "Anthropic: Claude Opus 4.6 (latest)" },
+      "subquadratic/subq-savant-1.4": { id: "subquadratic/subq-savant-1.4", name: "SubQ Savant 1.4" },
+      "meta-llama/llama-3.3-70b-instruct": {
+        id: "meta-llama/llama-3.3-70b-instruct",
+        name: "Llama 3.3 70B Instruct",
+      },
+    };
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(mockModelsDev));
+    });
+
+    try {
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const mockUrl = `http://127.0.0.1:${address.port}/models.json`;
+
+      fs.mkdirSync(path.join(t3Home, "caches"), { recursive: true });
+      fs.mkdirSync(path.join(jcodeHome, "cache"), { recursive: true });
+      fs.writeFileSync(
+        path.join(t3Home, "caches", "antigravity.json"),
+        JSON.stringify({
+          driver: "antigravity",
+          models: [{ slug: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }],
+        }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "cache", "opencode-go_models.json"),
+        JSON.stringify({
+          models: [{ id: "jev-1.14", name: "Jev 1.14" }],
+        }),
+        "utf8"
+      );
+
+      const {
+        createModelNameResolver,
+        formatModelDisplayName,
+        formatModelWithProviderLabel,
+        getModelsDevCachePath,
+        refreshModelsDevCache,
+      } = await import("../dist/lib/model-names.js");
+      const { readAcpConfig } = await import("../dist/lib/acp-config.js");
+
+      const offlineCfg = readAcpConfig(jcodeHome, { JCODE_MODELS_DEV_OFFLINE: "1" });
+      assert.equal(offlineCfg.modelsDevSync, false);
+
+      const cached = await refreshModelsDevCache({
+        jcodeDir: jcodeHome,
+        url: mockUrl,
+        timeoutMs: 5000,
+      });
+      assert.ok(cached, "expected mock models.dev refresh to succeed");
+      assert.equal(fs.existsSync(getModelsDevCachePath(jcodeHome)), true);
+      assert.equal(cached.tokenCasing.glm, "GLM");
+      assert.equal(cached.tokenCasing.deepseek, "DeepSeek");
+      assert.equal(cached.tokenCasing.minimax, "MiniMax");
+
+      const resolver = createModelNameResolver({ jcodeDir: jcodeHome, t3Dir: t3Home });
+
+      assert.equal(formatModelDisplayName("glm-5.4", resolver), "GLM-5.4");
+      assert.equal(formatModelDisplayName("glm-5.3-flash", resolver), "GLM-5.3-Flash");
+      assert.equal(formatModelDisplayName("deepseek-v4-pro", resolver), "DeepSeek V4 Pro");
+      assert.equal(formatModelDisplayName("gpt-6-luna", resolver), "GPT-6 Luna");
+      assert.equal(formatModelDisplayName("minimax-m4", resolver), "MiniMax-M4");
+      assert.equal(formatModelDisplayName("mimo-v2.6-pro", resolver), "MiMo-V2.6-Pro");
+      assert.equal(formatModelDisplayName("qwen3.8-flash", resolver), "Qwen3.8 Flash");
+      assert.equal(formatModelDisplayName("kimi-k3.1-pro", resolver), "Kimi K3.1 Pro");
+      assert.equal(formatModelDisplayName("z-ai/glm-5.4", resolver), "GLM-5.4");
+      assert.equal(formatModelDisplayName("claude-opus-4.6", resolver), "Claude Opus 4.6");
+      assert.equal(formatModelDisplayName("claude-opus-4.6-fast", resolver), "Claude Opus 4.6 Fast");
+      assert.equal(formatModelDisplayName("subq-savant-1.4-free", resolver), "SubQ Savant 1.4 Free");
+      assert.equal(formatModelDisplayName("gpt-6-luna[web]", resolver), "GPT-6 Luna [web]");
+      assert.equal(formatModelDisplayName("jev-1.14", resolver), "Jev 1.14");
+      assert.equal(
+        formatModelWithProviderLabel(formatModelDisplayName("gemini-pro-orchestrator-neon", resolver), "AG"),
+        "Orchestrator Neon (AG)"
+      );
+      // Dynamic Token Casing on completely unseen models
+      assert.equal(formatModelDisplayName("glm-6.5-pro", resolver), "GLM 6.5 Pro");
+      assert.equal(formatModelDisplayName("deepseek-v5-70b", resolver), "DeepSeek V5 70B");
+      assert.equal(formatModelDisplayName("qwen3:32b", resolver), "Qwen3:32B");
+    } finally {
+      server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("providers resolves canonical IDs, filters/orders providers, and matches /usage headings dynamically", async () => {
+    const {
+      buildProviderRegistry,
+      filterAndOrderProviders,
+      matchesUsageHeading,
+      resolveProviderId,
+      resolveUsageTargetProvider,
+    } = await import("../dist/lib/providers.js");
+    const { DEFAULT_ACP_CONFIG } = await import("../dist/lib/acp-config.js");
+
+    const registry = buildProviderRegistry([
+      { id: "zai", displayName: "Z.AI", authKind: "API key", aliases: ["z.ai", "z-ai", "zhipu"] },
+      { id: "kimi", displayName: "Kimi Code", authKind: "API key", aliases: ["kimi-code"] },
+      { id: "opencode", displayName: "OpenCode Zen", authKind: "API key", aliases: ["zen"] },
+      {
+        id: "alibaba-coding-plan",
+        displayName: "Alibaba Cloud Coding Plan",
+        authKind: "API key",
+        aliases: ["bailian"],
+      },
+      { id: "ollama", displayName: "Ollama", authKind: "local endpoint", aliases: [] },
+    ]);
+
+    assert.equal(resolveProviderId("Z.AI", registry), "zai");
+    assert.equal(resolveProviderId("Kimi Code", registry), "kimi");
+    assert.equal(resolveProviderId("OpenCode Zen", registry), "opencode");
+    assert.equal(resolveProviderId("Anthropic", registry), "claude");
+    assert.equal(resolveProviderId("Alibaba Cloud Coding Plan", registry), "alibaba-coding-plan");
+
+    const ordered = filterAndOrderProviders(["ollama", "zai", "antigravity", "copilot"], {
+      ...DEFAULT_ACP_CONFIG,
+      disabledProviders: ["copilot"],
+      providerOrder: ["zai"],
+    });
+    assert.deepEqual(ordered, ["zai", "antigravity", "ollama"]);
+
+    const allowlisted = filterAndOrderProviders(["ollama", "zai", "antigravity"], {
+      ...DEFAULT_ACP_CONFIG,
+      enabledProviders: ["ollama"],
+    });
+    assert.deepEqual(allowlisted, ["ollama"]);
+
+    assert.equal(resolveUsageTargetProvider("z.ai", "antigravity", registry), "zai");
+    assert.equal(resolveUsageTargetProvider("oc", "antigravity", registry), "opencode-go");
+    assert.equal(matchesUsageHeading("Z.AI (Coding Plan)", "zai", registry), true);
+    assert.equal(matchesUsageHeading("OpenCode Go", "opencode-go", registry), true);
+    assert.equal(matchesUsageHeading("ChatGPT (OpenAI)", "openai", registry), true);
+    assert.equal(matchesUsageHeading("DeepSeek API", "deepseek", registry), true);
+  });
+
+  it("agy-shim & switch-ag honor JCODE_ACCOUNT_SOURCE, per-thread JCODE_AG_STATE_PATH, and remove best", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acct-mode-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const hashA = "1111111111111111111111111111111111111111111111111111111111111111";
+      const hashB = "2222222222222222222222222222222222222222222222222222222222222222";
+      for (const [hash, email] of [
+        [hashA, "alpha@example.com"],
+        [hashB, "beta@example.com"],
+      ]) {
+        const tok = path.join(t3Home, "userdata", "providers", "antigravity", hash, "antigravity-acp", "antigravity-oauth-token");
+        fs.mkdirSync(path.dirname(tok), { recursive: true });
+        fs.writeFileSync(
+          tok,
+          JSON.stringify({
+            id_token_email: email,
+            token: { access_token: "at", refresh_token: "rt", expires_in: 3600 },
+          }),
+          "utf8"
+        );
+      }
+      fs.mkdirSync(path.join(jcodeHome, "bin"), { recursive: true });
+      fs.writeFileSync(
+        path.join(jcodeHome, "bin", process.platform === "win32" ? "agy-shim.exe" : "agy-shim"),
+        "",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "ag-active.json"),
+        JSON.stringify({ mode: "t3", hash: hashA, alias: "alpha", email: "alpha@example.com" }),
+        "utf8"
+      );
+
+      // 1. Per-thread state path overrides ag-active.json cleanly
+      const threadStatePath = path.join(tmpRoot, "thread-b.json");
+      fs.writeFileSync(
+        threadStatePath,
+        JSON.stringify({ mode: "t3", hash: hashB, alias: "beta", email: "beta@example.com" }),
+        "utf8"
+      );
+      const resolvedThreadB = execFileSync(process.execPath, [cliPath, "agy-shim", "--resolve-profile"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          JCODE_HOME: jcodeHome,
+          T3_HOME: t3Home,
+          JCODE_AG_STATE_PATH: threadStatePath,
+        },
+      }).trim();
+      assert.equal(resolvedThreadB, path.join(t3Home, "userdata", "providers", "antigravity", hashB));
+
+      // 2. Native jcode mode resolves empty profile dir but still injects t3-code MCP
+      const resolvedJcode = execFileSync(process.execPath, [cliPath, "agy-shim", "--resolve-profile"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          JCODE_HOME: jcodeHome,
+          T3_HOME: t3Home,
+          JCODE_ACCOUNT_SOURCE: "jcode",
+        },
+      }).trim();
+      assert.equal(resolvedJcode, "");
+
+      const bridgeStatePath = path.join(tmpRoot, "bridge.json");
+      fs.writeFileSync(
+        bridgeStatePath,
+        JSON.stringify({ endpoint: "http://127.0.0.1:44444/mcp", authorization: "Bearer jcode-mode" }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, "acp"),
+        `const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  process.stdout.write(line + "\\n");
+});
+rl.on("close", () => process.exit(0));
+`,
+        "utf8"
+      );
+      const jcodeShimOut = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const shim = spawn(process.execPath, [cliPath, "agy-shim", "acp"], {
+          cwd: tmpRoot,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            AGY_BIN: process.execPath,
+            JCODE_HOME: jcodeHome,
+            T3_HOME: t3Home,
+            JCODE_ACCOUNT_SOURCE: "jcode",
+            JCODE_T3_BRIDGE_STATE_PATH: bridgeStatePath,
+          },
+        });
+        const t = setTimeout(() => {
+          shim.kill();
+          reject(new Error("jcode-mode agy-shim timed out"));
+        }, 5000);
+        let buf = "";
+        shim.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          const line = buf.split(/\r?\n/)[0];
+          if (line?.trim()) {
+            clearTimeout(t);
+            shim.stdin.end();
+            shim.kill();
+            resolve(JSON.parse(line) as Record<string, unknown>);
+          }
+        });
+        shim.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: tmpRoot, mcpServers: [] } }) + "\n"
+        );
+      });
+      const injectedServers =
+        ((jcodeShimOut.params as { mcpServers?: Array<{ name?: string }> })?.mcpServers || []).map((s) => s.name);
+      assert.ok(injectedServers.includes("t3-code"), "expected t3-code MCP injected even in jcode mode");
+
+      // 3. switch-ag best is removed; switch-ag jcode updates ag-active.json to mode=jcode
+      const bestRes = spawnSync(process.execPath, [switchAgPath, "best"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.notEqual(bestRes.status, 0);
+      assert.match(`${bestRes.stdout}\n${bestRes.stderr}`, /removed for ToS/i);
+
+      const jcodeSw = spawnSync(process.execPath, [switchAgPath, "jcode"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.equal(jcodeSw.status, 0, jcodeSw.stderr);
+      const savedActive = JSON.parse(fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")) as { mode?: string };
+      assert.equal(savedActive.mode, "jcode");
+
+      // 4. config CLI subcommand round-trip
+      const cfgSource = spawnSync(process.execPath, [cliPath, "config", "source", "jcode"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.equal(cfgSource.status, 0);
+      const cfgDisable = spawnSync(process.execPath, [cliPath, "config", "disable", "Z.AI"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.equal(cfgDisable.status, 0);
+      const cfgShow = execFileSync(process.execPath, [cliPath, "config", "show"], {
+        encoding: "utf8",
+        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+      });
+      assert.match(cfgShow, /Account Source:\s+jcode/);
+      assert.match(cfgShow, /Disabled Providers:\s+zai/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("acp wrapper exposes per-model Account option, isolates per-thread switches, supports zai/openrouter/ollama, and never auto-switches on 429", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-account-"));
+    try {
+      const jcodeHome = path.join(tmpRoot, "jcode");
+      const t3Home = path.join(tmpRoot, "t3");
+      const hashA = crypto.createHash("sha256").update("antigravity").digest("hex");
+      const hashB = crypto.createHash("sha256").update("antigravity_2").digest("hex");
+      for (const [hash, email, displayName, id] of [
+        [hashA, "alpha@example.com", "Gemini Pro (Alpha)", "antigravity"],
+        [hashB, "beta@example.com", "Gemini Plus (Beta)", "antigravity_2"],
+      ]) {
+        const tok = path.join(t3Home, "userdata", "providers", "antigravity", hash, "antigravity-acp", "antigravity-oauth-token");
+        fs.mkdirSync(path.dirname(tok), { recursive: true });
+        fs.writeFileSync(tok, JSON.stringify({ id_token_email: email, token: { access_token: "at", refresh_token: "rt" } }), "utf8");
+        fs.mkdirSync(path.join(t3Home, "caches"), { recursive: true });
+        fs.writeFileSync(
+          path.join(t3Home, "caches", `${id}.json`),
+          JSON.stringify({ driver: "antigravity", instanceId: id, displayName, models: [] }),
+          "utf8"
+        );
+      }
+      fs.mkdirSync(path.join(jcodeHome, "bin"), { recursive: true });
+      fs.writeFileSync(
+        path.join(jcodeHome, "bin", process.platform === "win32" ? "agy-shim.exe" : "agy-shim"),
+        "",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "ag-active.json"),
+        JSON.stringify({ mode: "t3", hash: hashA, alias: "alpha", email: "alpha@example.com" }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(jcodeHome, "models-dev-names-cache.json"),
+        JSON.stringify({
+          fetchedAt: Date.now(),
+          names: { "glm-5.4": "GLM-5.4" },
+          tokenCasing: { glm: "GLM" },
+        }),
+        "utf8"
+      );
+      const t3ModelOptsPath = path.join(
+        t3Home,
+        "caches",
+        "acp-model-options-cba41e718b9d5ccf730046fde38974406c54e3b735bc99c9fc9244e515b71dd4.json"
+      );
+      fs.writeFileSync(t3ModelOptsPath, "{}\n", "utf8");
+
+      // Fake JCODE_BIN scripts executed by `process.execPath` with cwd=tmpRoot
+      fs.writeFileSync(
+        path.join(tmpRoot, "provider"),
+        `if (process.argv.includes("list")) {
+  process.stdout.write(JSON.stringify({ providers: [
+    { id: "antigravity", display_name: "Google (Antigravity)", auth_kind: "OAuth", aliases: [] },
+    { id: "zai", display_name: "Z.AI", auth_kind: "API key", aliases: ["z.ai"] },
+    { id: "openrouter", display_name: "OpenRouter", auth_kind: "API key", aliases: [] },
+    { id: "ollama", display_name: "Ollama", auth_kind: "local endpoint", aliases: [] }
+  ] }));
+}
+`,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, "model"),
+        `process.stdout.write(JSON.stringify({ routes: [
+  { provider: "Antigravity", model: "gemini-4-hydrogen-medium", available: true },
+  { provider: "Antigravity", model: "gemini-4-hydrogen-low", available: true },
+  { provider: "Antigravity", model: "gemini-pro-orchestrator-neon", available: true },
+  { provider: "Z.AI", model: "glm-5.4", available: true },
+  { provider: "OpenRouter", model: "z-ai/glm-5.4", available: true },
+  { provider: "Ollama", model: "qwen3:32b", available: true }
+] }));
+`,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, "auth"),
+        `process.stdout.write(JSON.stringify({ providers: [] }));\n`,
+        "utf8"
+      );
+      const logFile = path.join(tmpRoot, "fake-acp-log.jsonl");
+      fs.writeFileSync(
+        path.join(tmpRoot, "acp"),
+        `const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
+let curModel = "antigravity:gemini-4-hydrogen-medium";
+let curEffort = "medium";
+function buildConfig() {
+  return [
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: curModel, options: [] },
+    { id: "reasoning_effort", name: "Reasoning Effort", category: "thought_level", type: "select", currentValue: curEffort, options: [{ value: "medium", name: "Medium" }] },
+  ];
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  fs.appendFileSync(${JSON.stringify(logFile)}, line + "\\n");
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "jcode", version: "1.4.0" }, agentCapabilities: {} } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "sess-1",
+        models: { currentModelId: curModel, availableModels: [{ modelId: curModel, name: curModel }] },
+        configOptions: buildConfig(),
+      },
+    }) + "\\n");
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params.configId === "model") curModel = msg.params.value;
+    if (msg.params.configId === "reasoning_effort") curEffort = msg.params.value;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { configOptions: buildConfig() } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "429 RESOURCE_EXHAUSTED: quota exceeded" } }) + "\\n");
+  }
+});
+`,
+        "utf8"
+      );
+
+      // Note: omit JCODE_SHARED_DAEMON=1? Wait: without JCODE_SHARED_DAEMON=1, acp.ts also spawns `serve`!
+      // Instead create a tiny `serve` no-op so we ALSO verify per-thread isolated state file!
+      fs.writeFileSync(
+        path.join(tmpRoot, "serve"),
+        `setInterval(() => {}, 10000);\n`,
+        "utf8"
+      );
+
+      const child = spawn(process.execPath, [cliPath], {
+        cwd: tmpRoot,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          JCODE_BIN: process.execPath,
+          JCODE_HOME: jcodeHome,
+          T3_HOME: t3Home,
+          JCODE_MODELS_DEV_OFFLINE: "1",
+        },
+      });
+
+      interface RpcMsg {
+        id?: number;
+        method?: string;
+        result?: Record<string, unknown>;
+        error?: { code?: number; message?: string };
+        params?: Record<string, unknown>;
+      }
+      const waiters = new Map<number, (m: RpcMsg) => void>();
+      const updates: RpcMsg[] = [];
+      let nextId = 1;
+      let outBuf = "";
+      child.stdout.on("data", (d: Buffer) => {
+        outBuf += d.toString();
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const m = JSON.parse(line) as RpcMsg;
+          if (typeof m.id === "number" && waiters.has(m.id)) {
+            const r = waiters.get(m.id);
+            waiters.delete(m.id);
+            r?.(m);
+          } else if (m.method === "session/update") {
+            updates.push(m);
+          }
+        }
+      });
+
+      const req = (method: string, params: Record<string, unknown>) =>
+        new Promise<RpcMsg>((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            waiters.delete(id);
+            reject(new Error(`Timed out waiting for ${method}`));
+          }, 8000);
+          waiters.set(id, (m) => {
+            clearTimeout(timer);
+            resolve(m);
+          });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+
+      try {
+        await req("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const newRes = await req("session/new", { cwd: tmpRoot, mcpServers: [] });
+        const result = newRes.result as {
+          sessionId: string;
+          models: { availableModels: Array<{ modelId: string; name: string; _meta?: unknown }> };
+          configOptions: Array<{
+            id: string;
+            name: string;
+            category?: string;
+            currentValue?: string;
+            options?: Array<{ value: string; name: string }>;
+          }>;
+        };
+        const sid = result.sessionId;
+
+        const agModel = result.models.availableModels.find((m) => m.modelId === "antigravity/gemini-4-hydrogen");
+        assert.ok(agModel);
+        assert.equal(agModel._meta, undefined, "Antigravity models omit static _meta so T3 discovers Account option");
+        assert.ok(result.models.availableModels.some((m) => m.modelId === "zai/glm-5.4" && m.name === "GLM-5.4 (Z.AI)"));
+        assert.ok(result.models.availableModels.some((m) => m.modelId === "openrouter/z-ai/glm-5.4" && m.name === "GLM-5.4 (OR)"));
+        assert.ok(result.models.availableModels.some((m) => m.modelId === "ollama/qwen3:32b" && m.name === "Qwen3:32B (Ollama)"));
+
+        const accOpt = result.configOptions.find((c) => c.id === "account");
+        assert.ok(accOpt, "expected Account configOption on Antigravity model");
+        assert.equal(accOpt.name, "Account");
+        assert.equal(accOpt.category, "model_config");
+        assert.equal(accOpt.currentValue, `t3:${hashA}`);
+        assert.deepEqual(
+          accOpt.options?.map((o) => o.name),
+          ["Gemini Pro (Alpha)", "Gemini Plus (Beta)"]
+        );
+
+        // Select Account B per-thread
+        const setAcc = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "account",
+          value: `t3:${hashB}`,
+        });
+        assert.equal(setAcc.error, undefined);
+        const setAccCfg = (setAcc.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(setAccCfg.find((c) => c.id === "account")?.currentValue, `t3:${hashB}`);
+
+        // Global ag-active.json must remain untouched (hashA) for per-thread isolation!
+        const globalAfter = JSON.parse(fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")) as { hash?: string };
+        assert.equal(globalAfter.hash, hashA);
+
+        // Switch to OpenRouter multi-slash model -> hides Account option
+        const setOr = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "model",
+          value: "openrouter/z-ai/glm-5.4",
+        });
+        const orCfg = (setOr.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(orCfg.find((c) => c.id === "account"), undefined, "Account must not appear on non-Antigravity model");
+
+        // Switch to Ollama colon model
+        await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "model",
+          value: "ollama/qwen3:32b",
+        });
+
+        // Switch back to Antigravity -> Account returns with hashB selected and variant efforts
+        const setAgBack = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "model",
+          value: "antigravity/gemini-4-hydrogen",
+        });
+        const backCfg = (setAgBack.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(backCfg.find((c) => c.id === "account")?.currentValue, `t3:${hashB}`);
+        assert.deepEqual(
+          backCfg.find((c) => c.id === "reasoning_effort")?.options?.map((o) => o.value),
+          ["low", "medium"]
+        );
+
+        // Prompt triggers 429 -> must NOT auto-switch or retry!
+        const promptRes = await req("session/prompt", {
+          sessionId: sid,
+          prompt: [{ type: "text", text: "hello" }],
+        });
+        assert.ok(promptRes.error, "expected 429 error returned directly");
+        assert.match(promptRes.error.message || "", /429/);
+
+        // /provider disable zai hides zai/* and emits config_option_update
+        const updatesBefore = updates.length;
+        await req("session/prompt", {
+          sessionId: sid,
+          prompt: [{ type: "text", text: "/provider disable zai" }],
+        });
+        assert.ok(updates.length > updatesBefore);
+        const cfgUpdate = updates
+          .slice(updatesBefore)
+          .find((u) => (u.params?.update as { sessionUpdate?: string })?.sessionUpdate === "config_option_update");
+        assert.ok(cfgUpdate);
+        const updatedModels =
+          ((cfgUpdate.params?.update as { configOptions?: Array<{ id: string; options?: Array<{ value: string }> }> })
+            ?.configOptions?.find((c) => c.id === "model")?.options) || [];
+        assert.equal(updatedModels.some((o) => o.value.startsWith("zai/")), false);
+
+        // /clear deletes T3 learned acp-model-options cache & models-dev cache cleanly
+        assert.equal(fs.existsSync(t3ModelOptsPath), true);
+        const clearRes = await req("session/prompt", {
+          sessionId: sid,
+          prompt: [{ type: "text", text: "/clear" }],
+        });
+        assert.equal(clearRes.error, undefined);
+        assert.equal(fs.existsSync(t3ModelOptsPath), false);
+
+        // Verify fake ACP server logs
+        const logged = fs
+          .readFileSync(logFile, "utf8")
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => JSON.parse(l) as { method?: string; params?: { configId?: string; value?: string } });
+        assert.equal(
+          logged.some((m) => m.method === "session/set_config_option" && m.params?.configId === "account"),
+          false,
+          "account option must be handled locally and never forwarded to jcode"
+        );
+        assert.ok(
+          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "openrouter:z-ai/glm-5.4")
+        );
+        assert.ok(
+          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "ollama:qwen3:32b")
+        );
+        assert.equal(
+          logged.filter((m) => m.method === "session/prompt").length,
+          1,
+          "429 quota error must not trigger automatic retry"
+        );
+      } finally {
+        child.stdin.end();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill();
+            resolve();
+          }, 1500);
+          child.once("close", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
+    } catch (err) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      throw err;
     }
   });
 });
