@@ -1,26 +1,46 @@
 {
-  "name": "jcode-t3-acp",
+  "name": "@faelayis/jcode-t3code-acp",
   "version": "0.4.1",
-  "description": "ACP wrapper, T3 Code MCP bridge, and Antigravity account switcher CLI for J-Code (works on Node & Bun)",
+  "description": "Global CLI bridging J-Code into T3 Code ACP with unified models, per-model Provider & Account menus, MCP bridge, and universal model naming",
   "type": "module",
+  "packageManager": "bun@1.4.5",
+  "author": "Faelayis",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Faelayis/jcode-t3-acp.git"
+  },
+  "homepage": "https://github.com/Faelayis/jcode-t3-acp#readme",
+  "bugs": {
+    "url": "https://github.com/Faelayis/jcode-t3-acp/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.5.0"
   },
   "bin": {
-    "jcode-t3-acp": "./dist/cli.js",
-    "jcode-t3-mcp-bridge": "./dist/mcp-bridge.js",
-    "jcode-switch-ag": "./dist/switch-ag.js"
+    "jcode-t3code-acp": "./dist/cli.js",
+    "jcode-t3code-mcp-bridge": "./dist/bridge/mcp-bridge.js",
+    "jcode-switch-ag": "./dist/accounts/switch-ag.js"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
+    "clean": "bun -e \"import fs from 'node:fs'; fs.rmSync('dist', { recursive: true, force: true });\"",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
     "test": "node --test tests/smoke.test.ts",
-    "test:bun": "bun test tests/smoke.test.ts",
-    "prepublishOnly": "npm run build"
+    "test:bun": "bun test tests",
+    "check": "bun run format:check && bun run typecheck && bun run build && bun run test:bun && npm test",
+    "changelog": "bun scripts/generate-changelog.ts --changelog=CHANGELOG.md",
+    "prepublishOnly": "bun run clean && bun run build"
   },
   "keywords": [
     "jcode",
@@ -30,9 +50,8 @@
     "antigravity",
     "cli"
   ],
-  "license": "MIT",
   "devDependencies": {
-    "@types/node": "latest",
-    "typescript": "latest"
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

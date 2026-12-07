@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AcpConfig } from "./acp-config.js";
+import type { AcpConfig } from "./config.js";
 import { APPDATA, JCODE_DIR, T3_DIR } from "./paths.js";
 
 export const DEFAULT_MODELS_DEV_URL = "https://models.dev/models.json";
@@ -99,7 +99,7 @@ export function extractTokenCasingFromNames(names: Iterable<string>): Record<str
 
   for (const name of names) {
     if (!name) continue;
-    const tokens = name.split(/[\s\-/()\[\],:]+/).filter(Boolean);
+    const tokens = name.split(/[\s\-/()[\],:]+/).filter(Boolean);
     for (const token of tokens) {
       if (/^[A-Z]{2,8}$/.test(token)) {
         record(token);
@@ -176,7 +176,8 @@ function loadLocalNameMaps(
           };
           if (!Array.isArray(parsed.models)) continue;
           for (const m of parsed.models) {
-            const slug = typeof m?.slug === "string" ? m.slug : typeof m?.id === "string" ? m.id : "";
+            const slug =
+              typeof m?.slug === "string" ? m.slug : typeof m?.id === "string" ? m.id : "";
             const clean = cleanRegistryDisplayName(m?.name);
             if (slug && clean) indexSlugName(t3Names, slug, clean);
           }
@@ -195,7 +196,10 @@ function loadLocalNameMaps(
     if (fs.existsSync(manifestPath)) {
       const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
         manifest?: {
-          providers?: Record<string, { models?: Array<{ slug?: unknown; id?: unknown; name?: unknown }> }>;
+          providers?: Record<
+            string,
+            { models?: Array<{ slug?: unknown; id?: unknown; name?: unknown }> }
+          >;
         };
       };
       const providers = parsed?.manifest?.providers;
@@ -203,7 +207,8 @@ function loadLocalNameMaps(
         for (const p of Object.values(providers)) {
           if (!p || !Array.isArray(p.models)) continue;
           for (const m of p.models) {
-            const slug = typeof m?.slug === "string" ? m.slug : typeof m?.id === "string" ? m.id : "";
+            const slug =
+              typeof m?.slug === "string" ? m.slug : typeof m?.id === "string" ? m.id : "";
             const clean = cleanRegistryDisplayName(m?.name);
             if (slug && clean) indexSlugName(t3Names, slug, clean);
           }
@@ -230,7 +235,8 @@ function loadLocalNameMaps(
               ? parsed.models
               : [];
           for (const m of list) {
-            const slug = typeof m?.id === "string" ? m.id : typeof m?.slug === "string" ? m.slug : "";
+            const slug =
+              typeof m?.id === "string" ? m.id : typeof m?.slug === "string" ? m.slug : "";
             const clean = cleanRegistryDisplayName(m?.name);
             if (slug && clean) indexSlugName(jcodeNames, slug, clean);
           }
@@ -257,7 +263,8 @@ function loadLocalNameMaps(
           };
           const list = Array.isArray(parsed?.models) ? parsed.models : [];
           for (const m of list) {
-            const slug = typeof m?.id === "string" ? m.id : typeof m?.slug === "string" ? m.slug : "";
+            const slug =
+              typeof m?.id === "string" ? m.id : typeof m?.slug === "string" ? m.slug : "";
             const clean = cleanRegistryDisplayName(m?.name);
             if (slug && clean) indexSlugName(jcodeNames, slug, clean);
           }
@@ -302,7 +309,9 @@ export function parseModelsDevPayload(payload: unknown): {
       const hadLatest = /\(latest\)\s*$/i.test(rawName);
       const score = (hadVendorPrefix ? 0 : 2) + (hadLatest ? 0 : 1);
 
-      const keyId = (typeof entry.id === "string" && entry.id.trim() ? entry.id : fullId).toLowerCase();
+      const keyId = (
+        typeof entry.id === "string" && entry.id.trim() ? entry.id : fullId
+      ).toLowerCase();
       const slashIdx = keyId.lastIndexOf("/");
       const bare = slashIdx !== -1 ? keyId.slice(slashIdx + 1) : keyId;
       if (bare) {
@@ -342,12 +351,14 @@ export function loadModelsDevCache(jcodeDir: string = JCODE_DIR): ModelsDevNameC
   }
 }
 
-export async function refreshModelsDevCache(options: {
-  jcodeDir?: string;
-  url?: string;
-  timeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
-} = {}): Promise<ModelsDevNameCache | null> {
+export async function refreshModelsDevCache(
+  options: {
+    jcodeDir?: string;
+    url?: string;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {}
+): Promise<ModelsDevNameCache | null> {
   const jcodeDir = options.jcodeDir ?? JCODE_DIR;
   const env = options.env ?? process.env;
   const url = options.url || env.JCODE_MODELS_DEV_URL || DEFAULT_MODELS_DEV_URL;
@@ -402,10 +413,12 @@ export function maybeBackgroundRefreshModelsDev(
   });
 }
 
-export function createModelNameResolver(options: {
-  jcodeDir?: string;
-  t3Dir?: string;
-} = {}): ModelNameResolver {
+export function createModelNameResolver(
+  options: {
+    jcodeDir?: string;
+    t3Dir?: string;
+  } = {}
+): ModelNameResolver {
   const jcodeDir = options.jcodeDir ?? JCODE_DIR;
   const t3Dir = options.t3Dir ?? T3_DIR;
   const { t3Names, jcodeNames } = loadLocalNameMaps(jcodeDir, t3Dir);
@@ -420,10 +433,7 @@ export function createModelNameResolver(options: {
       if (k && v) tokenCasing.set(k.toLowerCase(), v);
     }
   }
-  const localCasing = extractTokenCasingFromNames([
-    ...jcodeNames.values(),
-    ...t3Names.values(),
-  ]);
+  const localCasing = extractTokenCasingFromNames([...jcodeNames.values(), ...t3Names.values()]);
   for (const [k, v] of Object.entries(localCasing)) {
     if (k && v) tokenCasing.set(k.toLowerCase(), v);
   }
@@ -502,10 +512,7 @@ function formatWithDynamicTokenCasing(slug: string, tokenCasing: Map<string, str
   return mergedTokens.map((word) => formatFallbackToken(word, tokenCasing)).join(" ");
 }
 
-export function formatModelDisplayName(
-  rawName: string,
-  resolver?: ModelNameResolver
-): string {
+export function formatModelDisplayName(rawName: string, resolver?: ModelNameResolver): string {
   const input = String(rawName || "").trim();
   if (!input) return "";
 

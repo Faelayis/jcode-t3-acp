@@ -2,18 +2,18 @@
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { readAcpConfig } from "../core/config.js";
+import { AGY_BIN, AGY_SHIM_PATH, HOME_DIR, JCODE_BIN, JCODE_DIR, T3_DIR } from "../core/paths.js";
 import {
-  ActiveAccountState,
-  AntigravityAccountOption,
-  AntigravityUsageLimits,
+  type ActiveAccountState,
+  type AntigravityAccountOption,
+  type AntigravityUsageLimits,
   discoverNativeJcodeAntigravityAccount,
   discoverT3AntigravityAccounts,
   loadT3AntigravityCacheMeta,
   resolveActiveAntigravityAccount,
   writeAccountStateFile,
-} from "./lib/accounts.js";
-import { readAcpConfig } from "./lib/acp-config.js";
-import { AGY_BIN, AGY_SHIM_PATH, HOME_DIR, JCODE_BIN, JCODE_DIR, T3_DIR } from "./lib/paths.js";
+} from "./index.js";
 
 const T3_AG_DIR = path.join(T3_DIR, "userdata", "providers", "antigravity");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
@@ -36,7 +36,9 @@ function isSameAccount(current: ActiveAccountState | null, acc: AntigravityAccou
     return current.mode === "jcode" && acc.mode === "jcode";
   }
   if (current.hash && acc.hash && current.hash === acc.hash) return true;
-  if (current.email && acc.email && current.email.toLowerCase() === acc.email.toLowerCase()) return true;
+  if (current.email && acc.email && current.email.toLowerCase() === acc.email.toLowerCase()) {
+    return true;
+  }
   return false;
 }
 
@@ -138,13 +140,20 @@ function parseAgyUsageJson(stdout: string): AntigravityUsageLimits | null {
   return windows.length > 0 ? { checkedAt: new Date().toISOString(), live: true, windows } : null;
 }
 
-function probeLiveAccountLimits(account: AntigravityAccountOption): Promise<AntigravityUsageLimits | null> {
+function probeLiveAccountLimits(
+  account: AntigravityAccountOption
+): Promise<AntigravityUsageLimits | null> {
   return new Promise((resolve) => {
     if (account.mode !== "t3" || !fs.existsSync(AGY_BIN) || !fs.existsSync(account.tokenPath)) {
       return resolve(null);
     }
     const usageHome = path.join(T3_AG_DIR, account.hash, "usage-home");
-    const usageTokenPath = path.join(usageHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    const usageTokenPath = path.join(
+      usageHome,
+      ".gemini",
+      "antigravity-cli",
+      "antigravity-oauth-token"
+    );
     try {
       fs.mkdirSync(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
       fs.copyFileSync(account.tokenPath, usageTokenPath);
@@ -201,7 +210,11 @@ async function printAccountsWithBars(
   accounts: AntigravityAccountOption[],
   nativeAccount: AntigravityAccountOption | null,
   current: ActiveAccountState,
-  { showHeader, showUsageHint, live = false }: { showHeader: boolean; showUsageHint: boolean; live?: boolean }
+  {
+    showHeader,
+    showUsageHint,
+    live = false,
+  }: { showHeader: boolean; showUsageHint: boolean; live?: boolean }
 ): Promise<void> {
   const { byHash: limitsMap, liveCount } = await loadLimitsMap(accounts, { live });
   let sourceNote: string;
@@ -212,7 +225,9 @@ async function printAccountsWithBars(
   } else {
     let newestChecked: string | null = null;
     for (const l of limitsMap.values()) {
-      if (l.checkedAt && (!newestChecked || l.checkedAt > newestChecked)) newestChecked = l.checkedAt;
+      if (l.checkedAt && (!newestChecked || l.checkedAt > newestChecked)) {
+        newestChecked = l.checkedAt;
+      }
     }
     sourceNote = newestChecked ? `T3 cache, checked ${formatAge(newestChecked)}` : "no cache";
   }
@@ -240,7 +255,9 @@ async function printAccountsWithBars(
     );
   }
   if (showUsageHint) {
-    console.log("\nUsage: jcode-switch-ag <alias|email|number|jcode|sync|list|limits> [--live] [--restart]");
+    console.log(
+      "\nUsage: jcode-switch-ag <alias|email|number|jcode|sync|list|limits> [--live] [--restart]"
+    );
   }
 }
 
@@ -300,7 +317,10 @@ function stopJcodeDaemonIfRequested(restartDaemon: boolean, cliEnv: NodeJS.Proce
   } catch {}
 }
 
-function switchTo(account: AntigravityAccountOption, { restartDaemon = false, quiet = false } = {}): void {
+function switchTo(
+  account: AntigravityAccountOption,
+  { restartDaemon = false, quiet = false } = {}
+): void {
   fs.mkdirSync(JCODE_DIR, { recursive: true });
 
   if (account.mode === "jcode") {
@@ -317,7 +337,9 @@ function switchTo(account: AntigravityAccountOption, { restartDaemon = false, qu
       console.log(
         `Switched jcode Antigravity -> jcode (${account.email ? `${account.email} | ` : ""}${account.label})`
       );
-      if (restartDaemon) console.log("jcode daemon stopped (will auto-start with native account on next request).");
+      if (restartDaemon) {
+        console.log("jcode daemon stopped (will auto-start with native account on next request).");
+      }
     }
     return;
   }
@@ -334,7 +356,10 @@ function switchTo(account: AntigravityAccountOption, { restartDaemon = false, qu
     fs.copyFileSync(JCODE_OAUTH_PATH, JCODE_OAUTH_BAK);
   }
   const tmpPath = `${JCODE_OAUTH_PATH}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
   fs.renameSync(tmpPath, JCODE_OAUTH_PATH);
 
   writeAccountStateFile(AG_ACTIVE_PATH, {
@@ -360,8 +385,12 @@ function switchTo(account: AntigravityAccountOption, { restartDaemon = false, qu
       const agLine = out.split("\n").find((l) => l.startsWith("antigravity\t"));
       if (agLine) authSummary = agLine.trim();
     } catch {}
-    console.log(`Switched jcode Antigravity -> ${account.alias} (${account.email} | ${account.label})`);
-    if (restartDaemon) console.log("jcode daemon stopped (will auto-start with new account on next request).");
+    console.log(
+      `Switched jcode Antigravity -> ${account.alias} (${account.email} | ${account.label})`
+    );
+    if (restartDaemon) {
+      console.log("jcode daemon stopped (will auto-start with new account on next request).");
+    }
     if (authSummary) console.log(`jcode auth: ${authSummary}`);
   }
 }
@@ -449,7 +478,9 @@ async function main(): Promise<void> {
     }
     const match = t3Accounts.find((a) => isSameAccount(current, a));
     if (!match) {
-      console.error(`Active jcode account (${current.email || current.hash}) not found in T3 Code profiles.`);
+      console.error(
+        `Active jcode account (${current.email || current.hash}) not found in T3 Code profiles.`
+      );
       process.exit(1);
     }
     await withSwitchLock(() => switchTo(match, { restartDaemon }));

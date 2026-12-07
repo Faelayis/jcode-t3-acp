@@ -7,15 +7,19 @@ import {
   getPackageVersion,
   resolveBunBin,
   resolvePreferredRuntime,
-} from "./paths.js";
+} from "../core/paths.js";
 
 const REPO_SLUG = "Faelayis/jcode-t3-acp";
 const REPO_GIT_URL = "https://github.com/Faelayis/jcode-t3-acp.git";
-const PACKAGE_NAME = "jcode-t3-acp";
+const PACKAGE_NAME = "@faelayis/jcode-t3code-acp";
+const LEGACY_PACKAGE_NAME = "jcode-t3-acp";
+const CLI_NAME = "jcode-t3code-acp";
 const WINDOWS_SHIM_BINS = [
+  "jcode-t3code-acp.exe",
+  "jcode-t3code-mcp-bridge.exe",
+  "jcode-switch-ag.exe",
   "jcode-t3-acp.exe",
   "jcode-t3-mcp-bridge.exe",
-  "jcode-switch-ag.exe",
 ] as const;
 
 export type PackageManager = "bun" | "npm";
@@ -45,22 +49,22 @@ interface WindowsShimGuard {
 }
 
 function printUpdateHelp(): void {
-  console.log(`jcode-t3-acp update — Update global install from GitHub (bypasses Bun cache)
+  console.log(`${CLI_NAME} update — Update global install from GitHub (bypasses Bun cache)
 
 Usage:
-  jcode-t3-acp update [options]
+  ${CLI_NAME} update [options]
 
 Options:
   --check, --dry-run   Check installed commit vs GitHub without installing
   --force, -f          Reinstall even when installed commit matches remote
-  --no-setup           Skip re-running \`jcode-t3-acp setup\` after install
+  --no-setup           Skip re-running \`${CLI_NAME} setup\` after install
   --bun                Force Bun global update
   --npm                Force npm global update
   --ref=<ref>          Git branch, tag, or commit SHA to install (default: main)
   --help, -h           Show this help`);
 }
 
-/** Parse CLI flags passed to `jcode-t3-acp update`. */
+/** Parse CLI flags passed to `jcode-t3code-acp update`. */
 export function parseUpdateArgs(args: string[]): ParseUpdateArgsResult {
   const options: UpdateOptions = {
     check: false,
@@ -148,13 +152,17 @@ export function resolveBunCacheDir(bunBin: string | null): string {
   return path.join(getBunInstallDir(), "install", "cache");
 }
 
-/** Remove only `jcode-t3-acp` entries from Bun's install cache so unrelated packages remain intact. */
+/** Remove only `jcode-t3code-acp` / legacy `jcode-t3-acp` entries from Bun's install cache. */
 export function clearBunPackageCache(cacheDir: string): string[] {
   if (!cacheDir || !fs.existsSync(cacheDir)) return [];
   const removed: string[] = [];
   for (const entry of fs.readdirSync(cacheDir)) {
     const lower = entry.toLowerCase();
-    if (!lower.includes("faelayis-jcode-t3-acp") && !lower.startsWith("jcode-t3-acp")) {
+    if (
+      !lower.includes("faelayis-jcode-t3-acp") &&
+      !lower.includes("jcode-t3code-acp") &&
+      !lower.startsWith("jcode-t3-acp")
+    ) {
       continue;
     }
     try {
@@ -167,13 +175,15 @@ export function clearBunPackageCache(cacheDir: string): string[] {
   return removed;
 }
 
-/** Read the pinned commit SHA for `jcode-t3-acp` from Bun's global lockfile. */
+/** Read the pinned commit SHA for `@faelayis/jcode-t3code-acp` or `jcode-t3-acp` from Bun's global lockfile. */
 export function getInstalledBunCommitSha(bunInstallDir = getBunInstallDir()): string | null {
   const lockPath = path.join(bunInstallDir, "install", "global", "bun.lock");
   if (!fs.existsSync(lockPath)) return null;
   try {
     const content = fs.readFileSync(lockPath, "utf8");
-    const match = content.match(/jcode-t3-acp@github:Faelayis\/jcode-t3-acp#([0-9a-f]{7,40})/i);
+    const match = content.match(
+      /(?:@faelayis\/jcode-t3code-acp|jcode-t3code-acp|jcode-t3-acp)@github:Faelayis\/jcode-t3-acp#([0-9a-f]{7,40})/i
+    );
     return match ? match[1].toLowerCase() : null;
   } catch {
     return null;
@@ -201,19 +211,27 @@ function resolveNpmGlobalRoot(): string | null {
   return root || null;
 }
 
-/** Read the installed `jcode-t3-acp` package version from the target package manager's global root. */
+/** Read the installed package version from the target package manager's global root. */
 export function getInstalledPackageVersion(
   manager: PackageManager,
   bunInstallDir = getBunInstallDir()
 ): string | null {
+  const roots: string[] = [];
   if (manager === "bun") {
-    return readPackageJsonVersion(
-      path.join(bunInstallDir, "install", "global", "node_modules", PACKAGE_NAME, "package.json")
-    );
+    roots.push(path.join(bunInstallDir, "install", "global", "node_modules"));
+  } else {
+    const npmRoot = resolveNpmGlobalRoot();
+    if (npmRoot) roots.push(npmRoot);
   }
-  const npmRoot = resolveNpmGlobalRoot();
-  if (!npmRoot) return null;
-  return readPackageJsonVersion(path.join(npmRoot, PACKAGE_NAME, "package.json"));
+  for (const root of roots) {
+    const scoped = readPackageJsonVersion(
+      path.join(root, "@faelayis", "jcode-t3code-acp", "package.json")
+    );
+    if (scoped) return scoped;
+    const legacy = readPackageJsonVersion(path.join(root, LEGACY_PACKAGE_NAME, "package.json"));
+    if (legacy) return legacy;
+  }
+  return null;
 }
 
 /** Resolve the latest commit SHA for a ref via GitHub API, `git ls-remote`, or an explicit SHA. */
@@ -224,7 +242,7 @@ export async function resolveRemoteHeadSha(ref = "main"): Promise<RemoteHeadResu
 
   const headers: Record<string, string> = {
     Accept: "application/vnd.github.sha",
-    "User-Agent": `jcode-t3-acp/${getPackageVersion()}`,
+    "User-Agent": `${CLI_NAME}/${getPackageVersion()}`,
   };
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (token) {
@@ -357,12 +375,33 @@ function resolveInstalledCliPath(manager: PackageManager, bunInstallDir: string)
   const candidates: string[] = [];
   if (manager === "bun") {
     candidates.push(
-      path.join(bunInstallDir, "install", "global", "node_modules", PACKAGE_NAME, "dist", "cli.js")
+      path.join(
+        bunInstallDir,
+        "install",
+        "global",
+        "node_modules",
+        "@faelayis",
+        "jcode-t3code-acp",
+        "dist",
+        "cli.js"
+      ),
+      path.join(
+        bunInstallDir,
+        "install",
+        "global",
+        "node_modules",
+        LEGACY_PACKAGE_NAME,
+        "dist",
+        "cli.js"
+      )
     );
   } else {
     const npmRoot = resolveNpmGlobalRoot();
     if (npmRoot) {
-      candidates.push(path.join(npmRoot, PACKAGE_NAME, "dist", "cli.js"));
+      candidates.push(
+        path.join(npmRoot, "@faelayis", "jcode-t3code-acp", "dist", "cli.js"),
+        path.join(npmRoot, LEGACY_PACKAGE_NAME, "dist", "cli.js")
+      );
     }
   }
   candidates.push(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js"));
@@ -373,7 +412,7 @@ function resolveInstalledCliPath(manager: PackageManager, bunInstallDir: string)
   return candidates[candidates.length - 1];
 }
 
-/** Execute `jcode-t3-acp update` and return the process exit code. */
+/** Execute `jcode-t3code-acp update` and return the process exit code. */
 export async function runUpdate(args: string[]): Promise<number> {
   const { options, error } = parseUpdateArgs(args);
   if (options.help) {
@@ -403,7 +442,8 @@ export async function runUpdate(args: string[]): Promise<number> {
   }
 
   const installedSha = manager === "bun" ? getInstalledBunCommitSha(bunInstallDir) : null;
-  const installedVersion = getInstalledPackageVersion(manager, bunInstallDir) || getPackageVersion();
+  const installedVersion =
+    getInstalledPackageVersion(manager, bunInstallDir) || getPackageVersion();
   const shortRemote = remote.sha.slice(0, 7);
   const spec = `github:${REPO_SLUG}#${remote.sha}`;
   const upToDate = Boolean(
@@ -425,7 +465,7 @@ export async function runUpdate(args: string[]): Promise<number> {
 
   if (upToDate && !options.force) {
     console.log(
-      `jcode-t3-acp is already up to date (v${installedVersion} @ ${shortRemote}). Use --force to reinstall.`
+      `${CLI_NAME} is already up to date (v${installedVersion} @ ${shortRemote}). Use --force to reinstall.`
     );
     return 0;
   }

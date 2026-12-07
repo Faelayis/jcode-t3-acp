@@ -1,17 +1,17 @@
 #!/usr/bin/env node
-import { ChildProcessByStdio, spawn } from "node:child_process";
-import readline from "node:readline";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
 import path from "node:path";
-import { Readable, Writable } from "node:stream";
-import { JCODE_DIR, getPackageVersion } from "./lib/paths.js";
+import readline from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { JCODE_DIR, getPackageVersion } from "../core/paths.js";
 import {
-  BridgeState,
-  ExtraHttpMcpServer,
-  ExtraMcpServer,
-  ExtraStdioMcpServer,
+  type BridgeState,
+  type ExtraHttpMcpServer,
+  type ExtraMcpServer,
+  type ExtraStdioMcpServer,
   buildT3HeadersMap,
   readBridgeStateFromPath,
-} from "./lib/mcp-state.js";
+} from "./mcp-state.js";
 
 const BRIDGE_STATE_PATH =
   process.env.JCODE_T3_BRIDGE_STATE_PATH || path.join(JCODE_DIR, "t3-mcp-bridge.json");
@@ -116,10 +116,7 @@ function parseSseBlock(block: string): SseEvent | null {
   return { event: eventName, data: dataLines.join("\n") };
 }
 
-async function consumeSseStream(
-  res: Response,
-  onEvent: (ev: SseEvent) => void
-): Promise<void> {
+async function consumeSseStream(res: Response, onEvent: (ev: SseEvent) => void): Promise<void> {
   if (!res.body) {
     const text = await res.text().catch(() => "");
     for (const block of text.split(/\r?\n\r?\n/)) {
@@ -310,7 +307,7 @@ async function ensurePrimaryInitialized(state: BridgeState): Promise<void> {
     params: {
       protocolVersion: mcpProtocolVersion || "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
+      clientInfo: { name: "jcode-t3code-mcp-bridge", version: PACKAGE_VERSION },
     },
   });
   const res = await postToPrimary(state, initBody, META_TIMEOUT_MS);
@@ -321,8 +318,7 @@ async function ensurePrimaryInitialized(state: BridgeState): Promise<void> {
 
   await consumeMcpHttpResponse(res, (payload) => {
     const result = payload.result as
-      | { protocolVersion?: string; capabilities?: Record<string, unknown> }
-      | undefined;
+      { protocolVersion?: string; capabilities?: Record<string, unknown> } | undefined;
     if (result?.protocolVersion) mcpProtocolVersion = result.protocolVersion;
     if (result?.capabilities && typeof result.capabilities === "object") {
       primaryUpstreamCapabilities = result.capabilities;
@@ -431,7 +427,7 @@ class UpstreamHttpClient implements ExtraUpstreamClient {
         params: {
           protocolVersion: this.protocolVersion,
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
+          clientInfo: { name: "jcode-t3code-mcp-bridge", version: PACKAGE_VERSION },
         },
       },
       META_TIMEOUT_MS
@@ -444,10 +440,7 @@ class UpstreamHttpClient implements ExtraUpstreamClient {
       const pv = payload.result?.protocolVersion;
       if (typeof pv === "string" && pv) this.protocolVersion = pv;
     });
-    await this.post(
-      { jsonrpc: "2.0", method: "notifications/initialized" },
-      META_TIMEOUT_MS
-    )
+    await this.post({ jsonrpc: "2.0", method: "notifications/initialized" }, META_TIMEOUT_MS)
       .then((r) => r.body?.cancel().catch(() => {}))
       .catch(() => {});
     this.initialized = true;
@@ -633,7 +626,7 @@ class UpstreamSseClient implements ExtraUpstreamClient {
         {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
+          clientInfo: { name: "jcode-t3code-mcp-bridge", version: PACKAGE_VERSION },
         },
         META_TIMEOUT_MS
       );
@@ -815,7 +808,9 @@ class UpstreamStdioClient implements ExtraUpstreamClient {
     child.on("exit", (code) => {
       this.initialized = false;
       this.child = null;
-      this.rejectAll(new Error(`Stdio MCP server "${this.serverName}" exited (${code ?? "signal"})`));
+      this.rejectAll(
+        new Error(`Stdio MCP server "${this.serverName}" exited (${code ?? "signal"})`)
+      );
     });
   }
 
@@ -830,7 +825,7 @@ class UpstreamStdioClient implements ExtraUpstreamClient {
         {
           protocolVersion: "2025-03-26",
           capabilities: {},
-          clientInfo: { name: "jcode-t3-mcp-bridge", version: PACKAGE_VERSION },
+          clientInfo: { name: "jcode-t3code-mcp-bridge", version: PACKAGE_VERSION },
         },
         META_TIMEOUT_MS
       );
@@ -1081,9 +1076,7 @@ async function handleMessage(line: string): Promise<void> {
 
   if (method === "initialize") {
     const requestedVersion =
-      typeof msg.params?.protocolVersion === "string"
-        ? msg.params.protocolVersion
-        : "2025-03-26";
+      typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "2025-03-26";
     mcpProtocolVersion = requestedVersion;
     const state = readBridgeStateFromPath(BRIDGE_STATE_PATH);
     if (state?.endpoint) {

@@ -8,16 +8,16 @@ import {
   findT3HashByEmail,
   findT3ProfileDirByHash,
   readAccountStateFile,
-} from "./lib/accounts.js";
-import { readAcpConfig } from "./lib/acp-config.js";
-import { AGY_BIN, JCODE_DIR, T3_DIR } from "./lib/paths.js";
+} from "../accounts/index.js";
+import { readAcpConfig } from "../core/config.js";
+import { AGY_BIN, JCODE_DIR, T3_DIR } from "../core/paths.js";
 import {
-  HeaderEntry,
+  type HeaderEntry,
   buildT3HeadersMap,
   normalizeKeyValueList,
   readBridgeStateFromPath,
   toHeaderEntries,
-} from "./lib/mcp-state.js";
+} from "./mcp-state.js";
 
 const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
@@ -267,7 +267,10 @@ const env: NodeJS.ProcessEnv = {
 const isAcpCommand = args[0] === "acp";
 const isPassthroughAcpFlag = args
   .slice(1)
-  .some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--login");
+  .some(
+    (arg) =>
+      arg === "--help" || arg === "-h" || arg === "--version" || arg === "-V" || arg === "--login"
+  );
 
 if (isAcpCommand) {
   activeProfileDir = resolveActiveProfileDir();

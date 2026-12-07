@@ -1,4 +1,7 @@
 node_modules/
+dist/
 dist-test/
+release-artifacts/
+release_notes.md
 *.log
 .DS_Store

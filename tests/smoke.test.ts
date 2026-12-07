@@ -13,13 +13,13 @@ const expectedVersion = (
   JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")) as { version: string }
 ).version;
 const cliPath = path.join(rootDir, "dist", "cli.js");
-const bridgePath = path.join(rootDir, "dist", "mcp-bridge.js");
-const switchAgPath = path.join(rootDir, "dist", "switch-ag.js");
+const bridgePath = path.join(rootDir, "dist", "bridge", "mcp-bridge.js");
+const switchAgPath = path.join(rootDir, "dist", "accounts", "switch-ag.js");
 
-describe("jcode-t3-acp CLI", () => {
+describe("jcode-t3code-acp CLI", () => {
   it("prints help and version", () => {
     const help = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
-    assert.match(help, /jcode-t3-acp/);
+    assert.match(help, /jcode-t3code-acp/);
     assert.match(help, /\bupdate\b/);
     const ver = execFileSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" }).trim();
     assert.match(ver, /^\d+\.\d+\.\d+/);
@@ -107,7 +107,8 @@ describe("jcode-t3-acp CLI", () => {
     const initResp = responses.find((r) => r.id === 1);
     const pingResp = responses.find((r) => r.id === 2);
     assert.ok(initResp);
-    const serverInfo = (initResp.result as { serverInfo?: { name?: string; version?: string } })?.serverInfo;
+    const serverInfo = (initResp.result as { serverInfo?: { name?: string; version?: string } })
+      ?.serverInfo;
     assert.equal(serverInfo?.name, "t3-code");
     assert.equal(serverInfo?.version, expectedVersion);
     assert.ok(pingResp);
@@ -121,10 +122,22 @@ describe("jcode-t3-acp CLI", () => {
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content, "utf8");
       };
-      writeSkill(".agents/skills/demo-agent/SKILL.md", "---\nname: demo-agent\ndescription: Demo agent skill\n---\nbody\n");
-      writeSkill(".claude/commands/demo-cmd.md", "---\ndescription: Demo claude command\n---\nbody\n");
-      writeSkill(".cursor/skills/demo-cursor/SKILL.md", "---\nname: demo-cursor\ndescription: Demo cursor skill\n---\nbody\n");
-      writeSkill(".opencode/skills/demo-opencode/SKILL.md", "---\nname: demo-opencode\ndescription: Demo opencode skill\n---\nbody\n");
+      writeSkill(
+        ".agents/skills/demo-agent/SKILL.md",
+        "---\nname: demo-agent\ndescription: Demo agent skill\n---\nbody\n"
+      );
+      writeSkill(
+        ".claude/commands/demo-cmd.md",
+        "---\ndescription: Demo claude command\n---\nbody\n"
+      );
+      writeSkill(
+        ".cursor/skills/demo-cursor/SKILL.md",
+        "---\nname: demo-cursor\ndescription: Demo cursor skill\n---\nbody\n"
+      );
+      writeSkill(
+        ".opencode/skills/demo-opencode/SKILL.md",
+        "---\nname: demo-opencode\ndescription: Demo opencode skill\n---\nbody\n"
+      );
 
       const child = spawn(process.execPath, [cliPath], {
         stdio: ["pipe", "pipe", "pipe"],
@@ -193,7 +206,10 @@ describe("jcode-t3-acp CLI", () => {
             } else if (msg.method === "session/update") {
               const upd = (msg.params as { update?: Record<string, unknown> })?.update;
               if (upd?.sessionUpdate === "available_commands_update") {
-                commandsUpdate = upd.availableCommands as Array<{ name: string; description?: string }>;
+                commandsUpdate = upd.availableCommands as Array<{
+                  name: string;
+                  description?: string;
+                }>;
               } else if (upd?.sessionUpdate === "agent_message_chunk") {
                 const text = (upd.content as { text?: string })?.text;
                 if (typeof text === "string") {
@@ -222,21 +238,32 @@ describe("jcode-t3-acp CLI", () => {
       });
 
       assert.ok(sessionResp, "expected session/new response");
-      const modelsBlock = (sessionResp.result as { models?: { availableModels?: Array<{ modelId: string; name: string }> } })?.models;
+      const modelsBlock = (
+        sessionResp.result as {
+          models?: { availableModels?: Array<{ modelId: string; name: string }> };
+        }
+      )?.models;
       const availableModels = modelsBlock?.availableModels || [];
       assert.ok(availableModels.length > 0, "expected availableModels");
       const modelIds = availableModels.map((m) => m.modelId);
-      assert.equal(new Set(modelIds).size, modelIds.length, "expected deduplicated unified model IDs");
+      assert.equal(
+        new Set(modelIds).size,
+        modelIds.length,
+        "expected deduplicated unified model IDs"
+      );
       const firstIndex = (id: string) => modelIds.indexOf(id);
       const g4Idx = firstIndex("gemini-4-hydrogen");
       const oaiIdx = firstIndex("gpt-6-luna");
       const cpIdx = firstIndex("claude-sonnet-4.6");
-      if (g4Idx >= 0 && oaiIdx >= 0) assert.ok(g4Idx < oaiIdx, "expected antigravity primary before openai primary");
-      if (oaiIdx >= 0 && cpIdx >= 0) assert.ok(oaiIdx < cpIdx, "expected openai primary before copilot primary");
+      if (g4Idx >= 0 && oaiIdx >= 0)
+        assert.ok(g4Idx < oaiIdx, "expected antigravity primary before openai primary");
+      if (oaiIdx >= 0 && cpIdx >= 0)
+        assert.ok(oaiIdx < cpIdx, "expected openai primary before copilot primary");
       const g3Idx = firstIndex("gemini-3-flash");
       const g25Idx = firstIndex("gemini-2.5-flash");
       if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
-      if (g3Idx >= 0 && g25Idx >= 0) assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
+      if (g3Idx >= 0 && g25Idx >= 0)
+        assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
       const g4Model = availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
       if (g4Model) {
         assert.equal(g4Model.name, "Gemini 4 Hydrogen");
@@ -250,15 +277,24 @@ describe("jcode-t3-acp CLI", () => {
         assert.equal(gpt6Luna.name, "GPT-6 Luna");
       }
       for (const m of availableModels) {
-        assert.match(m.name, /^(?:[A-Z0-9]|o\d)/, `expected capitalized model display name, got "${m.name}"`);
-        assert.ok(!m.name.includes("_"), `unexpected raw underscore in model display name "${m.name}"`);
+        assert.match(
+          m.name,
+          /^(?:[A-Z0-9]|o\d)/,
+          `expected capitalized model display name, got "${m.name}"`
+        );
+        assert.ok(
+          !m.name.includes("_"),
+          `unexpected raw underscore in model display name "${m.name}"`
+        );
         assert.doesNotMatch(
           m.name,
           /\((?:AG|OAI|OAI API|Copilot|OC Go|OC Zen|OR|Z\.AI)\)$/,
           `unexpected provider suffix on model display name "${m.name}"`
         );
       }
-      const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
+      const configOptions =
+        (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions ||
+        [];
       const providerOpt = configOptions.find((o) => o.id === "provider");
       assert.ok(providerOpt, "expected provider configOption");
       assert.equal(providerOpt.name, "Provider");
@@ -270,14 +306,27 @@ describe("jcode-t3-acp CLI", () => {
       assert.ok(effortOptions.length > 0, "expected at least one effort option");
       for (const opt of effortOptions) {
         assert.match(opt.name, /^[A-Z]/, `expected Title Case effort label, got "${opt.name}"`);
-        assert.notEqual(opt.name, opt.name.toLowerCase(), `expected non-lowercase label for "${opt.value}"`);
+        assert.notEqual(
+          opt.name,
+          opt.name.toLowerCase(),
+          `expected non-lowercase label for "${opt.value}"`
+        );
         if (opt.value === "xhigh") assert.equal(opt.name, "Extra High");
         if (opt.value === "xlow") assert.equal(opt.name, "Extra Low");
       }
 
       assert.ok(commandsUpdate, "expected available_commands_update");
       const names = new Set(commandsUpdate.map((c) => c.name));
-      for (const cmd of ["status", "help", "reload", "clear", "skills", "provider", "ag", "usage"]) {
+      for (const cmd of [
+        "status",
+        "help",
+        "reload",
+        "clear",
+        "skills",
+        "provider",
+        "ag",
+        "usage",
+      ]) {
         assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
       }
       assert.equal(names.has("fallback"), false, "expected /fallback to be removed");
@@ -298,7 +347,7 @@ describe("jcode-t3-acp CLI", () => {
       assert.match(statusText, /Account Source:/);
       assert.doesNotMatch(statusText, /Fallback:/);
       assert.ok(
-        versionText.includes(`jcode-t3-acp v${expectedVersion}`),
+        versionText.includes(`jcode-t3code-acp v${expectedVersion}`),
         `expected wrapper version in /version output, got: ${versionText}`
       );
       assert.match(versionText, /jcode v\d+\.\d+\.\d+/);
@@ -335,10 +384,7 @@ describe("jcode-t3-acp CLI", () => {
         encoding: "utf8",
         env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
       }).trim();
-      assert.equal(
-        resolved,
-        path.join(t3Home, "userdata", "providers", "antigravity", hash)
-      );
+      assert.equal(resolved, path.join(t3Home, "userdata", "providers", "antigravity", hash));
 
       const acpHelpRes = spawnSync(process.execPath, [cliPath, "agy-shim", "acp", "--help"], {
         encoding: "utf8",
@@ -402,7 +448,12 @@ describe("jcode-t3-acp CLI", () => {
 
   it("mcp-bridge returns -32001 when inactive, forwards headers/SSE/timeout, and multiplexes HTTP+SSE+stdio servers", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-bridge-test-"));
-    const primarySeen: Array<{ method: string; auth?: string; exposure?: string; custom?: string }> = [];
+    const primarySeen: Array<{
+      method: string;
+      auth?: string;
+      exposure?: string;
+      custom?: string;
+    }> = [];
     const primaryNotificationStreams: http.ServerResponse[] = [];
     const sseNotificationStreams: http.ServerResponse[] = [];
     let slowMode = false;
@@ -422,15 +473,27 @@ describe("jcode-t3-acp CLI", () => {
         body += c.toString();
       });
       req.on("end", () => {
-        const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: Record<string, unknown> };
+        const msg = JSON.parse(body) as {
+          id?: unknown;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
         primarySeen.push({
           method: msg.method || "",
-          auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          exposure: typeof req.headers["t3-tool-exposure"] === "string" ? req.headers["t3-tool-exposure"] : undefined,
-          custom: typeof req.headers["x-custom-t3"] === "string" ? req.headers["x-custom-t3"] : undefined,
+          auth:
+            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          exposure:
+            typeof req.headers["t3-tool-exposure"] === "string"
+              ? req.headers["t3-tool-exposure"]
+              : undefined,
+          custom:
+            typeof req.headers["x-custom-t3"] === "string" ? req.headers["x-custom-t3"] : undefined,
         });
         if (msg.method === "initialize") {
-          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "prim-sid-1" });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "mcp-session-id": "prim-sid-1",
+          });
           res.end(
             JSON.stringify({
               jsonrpc: "2.0",
@@ -460,7 +523,9 @@ describe("jcode-t3-acp CLI", () => {
               jsonrpc: "2.0",
               id: msg.id,
               result: {
-                tools: [{ name: "t3_ping", description: "Primary ping", inputSchema: { type: "object" } }],
+                tools: [
+                  { name: "t3_ping", description: "Primary ping", inputSchema: { type: "object" } },
+                ],
               },
             })}\n\n`
           );
@@ -501,10 +566,23 @@ describe("jcode-t3-acp CLI", () => {
         body += c.toString();
       });
       req.on("end", () => {
-        const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        const msg = JSON.parse(body) as {
+          id?: unknown;
+          method?: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
         if (msg.method === "initialize") {
-          res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "extra-http-1" });
-          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }));
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "mcp-session-id": "extra-http-1",
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            })
+          );
           return;
         }
         if (msg.method === "notifications/initialized") {
@@ -518,7 +596,11 @@ describe("jcode-t3-acp CLI", () => {
             JSON.stringify({
               jsonrpc: "2.0",
               id: msg.id,
-              result: { tools: [{ name: "echo_http", description: "HTTP tool", inputSchema: { type: "object" } }] },
+              result: {
+                tools: [
+                  { name: "echo_http", description: "HTTP tool", inputSchema: { type: "object" } },
+                ],
+              },
             })
           );
           return;
@@ -559,17 +641,27 @@ describe("jcode-t3-acp CLI", () => {
           body += c.toString();
         });
         req.on("end", () => {
-          const msg = JSON.parse(body) as { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          const msg = JSON.parse(body) as {
+            id?: unknown;
+            method?: string;
+            params?: { name?: string; arguments?: Record<string, unknown> };
+          };
           res.writeHead(202);
           res.end();
           const stream = sseNotificationStreams[0];
           if (!stream || msg.id === undefined) return;
           if (msg.method === "initialize") {
-            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } })}\n\n`);
+            stream.write(
+              `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } })}\n\n`
+            );
           } else if (msg.method === "tools/list") {
-            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_sse", description: "SSE tool", inputSchema: { type: "object" } }] } })}\n\n`);
+            stream.write(
+              `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_sse", description: "SSE tool", inputSchema: { type: "object" } }] } })}\n\n`
+            );
           } else if (msg.method === "tools/call") {
-            stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `sse:${msg.params?.name}:${JSON.stringify(msg.params?.arguments || {})}` }] } })}\n\n`);
+            stream.write(
+              `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `sse:${msg.params?.name}:${JSON.stringify(msg.params?.arguments || {})}` }] } })}\n\n`
+            );
           }
         });
         return;
@@ -618,7 +710,10 @@ rl.on("line", (line) => {
       };
 
       // 1. Inactive bridge must return -32001 on tools/list (never empty { tools: [] })
-      const inactiveChild = spawn(process.execPath, [bridgePath], { stdio: ["pipe", "pipe", "pipe"], env: bridgeEnv });
+      const inactiveChild = spawn(process.execPath, [bridgePath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: bridgeEnv,
+      });
       const inactiveResp = await new Promise<Record<string, unknown>>((resolve, reject) => {
         const t = setTimeout(() => {
           inactiveChild.kill();
@@ -638,7 +733,9 @@ rl.on("line", (line) => {
             }
           }
         });
-        inactiveChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }) + "\n");
+        inactiveChild.stdin.write(
+          JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }) + "\n"
+        );
       });
       assert.equal((inactiveResp.error as { code?: number })?.code, -32001);
 
@@ -678,7 +775,10 @@ rl.on("line", (line) => {
         "utf8"
       );
 
-      const bridge = spawn(process.execPath, [bridgePath], { stdio: ["pipe", "pipe", "pipe"], env: bridgeEnv });
+      const bridge = spawn(process.execPath, [bridgePath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: bridgeEnv,
+      });
       const inbox: Array<Record<string, unknown>> = [];
       let waitResolve: (() => void) | null = null;
       let outBuf = "";
@@ -709,9 +809,15 @@ rl.on("line", (line) => {
           waitResolve = check;
         });
 
-      const sendReq = (msg: Record<string, unknown>) => bridge.stdin.write(JSON.stringify(msg) + "\n");
+      const sendReq = (msg: Record<string, unknown>) =>
+        bridge.stdin.write(JSON.stringify(msg) + "\n");
 
-      sendReq({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {} } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {} },
+      });
       const initMsg = await waitForMsg((m) => m.id === 1, "initialize");
       const caps = (initMsg.result as { capabilities?: Record<string, unknown> })?.capabilities;
       assert.ok(caps?.resources, "expected upstream resources capability passthrough");
@@ -720,7 +826,9 @@ rl.on("line", (line) => {
 
       sendReq({ jsonrpc: "2.0", id: 2, method: "tools/list" });
       const listMsg = await waitForMsg((m) => m.id === 2, "tools/list");
-      const tools = ((listMsg.result as { tools?: Array<{ name: string }> })?.tools || []).map((t) => t.name);
+      const tools = ((listMsg.result as { tools?: Array<{ name: string }> })?.tools || []).map(
+        (t) => t.name
+      );
       assert.ok(tools.includes("t3_ping"));
       assert.ok(tools.includes("my-http__echo_http"));
       assert.ok(tools.includes("my-sse__echo_sse"));
@@ -729,25 +837,49 @@ rl.on("line", (line) => {
       // Verify primary headers
       assert.ok(
         primarySeen.some(
-          (s) => s.method === "tools/list" && s.auth === "Bearer t3-tok" && s.exposure === "deferred" && s.custom === "yes"
+          (s) =>
+            s.method === "tools/list" &&
+            s.auth === "Bearer t3-tok" &&
+            s.exposure === "deferred" &&
+            s.custom === "yes"
         )
       );
 
       // Call primary + HTTP + SSE + stdio tools
-      sendReq({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "t3_ping", arguments: {} } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "t3_ping", arguments: {} },
+      });
       const primaryCall = await waitForMsg((m) => m.id === 3, "primary tools/call");
       assert.match(JSON.stringify(primaryCall.result), /primary-ok/);
       assert.ok(inbox.some((m) => m.method === "notifications/progress"));
 
-      sendReq({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "my-http__echo_http", arguments: { a: 1 } } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "my-http__echo_http", arguments: { a: 1 } },
+      });
       const httpCall = await waitForMsg((m) => m.id === 4, "http tools/call");
       assert.match(JSON.stringify(httpCall.result), /http:echo_http:hval:/);
 
-      sendReq({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "my-sse__echo_sse", arguments: { b: 2 } } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "my-sse__echo_sse", arguments: { b: 2 } },
+      });
       const sseCall = await waitForMsg((m) => m.id === 5, "sse tools/call");
       assert.match(JSON.stringify(sseCall.result), /sse:echo_sse:/);
 
-      sendReq({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "my-stdio__echo_stdio", arguments: {} } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "my-stdio__echo_stdio", arguments: {} },
+      });
       const stdioCall = await waitForMsg((m) => m.id === 6, "stdio tools/call");
       assert.match(JSON.stringify(stdioCall.result), /stdio:echo_stdio:sval/);
 
@@ -756,11 +888,19 @@ rl.on("line", (line) => {
       primaryNotificationStreams[0].write(
         `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`
       );
-      await waitForMsg((m) => m.method === "notifications/tools/list_changed", "GET SSE notification");
+      await waitForMsg(
+        (m) => m.method === "notifications/tools/list_changed",
+        "GET SSE notification"
+      );
 
       // Verify custom MCP_BRIDGE_CALL_TIMEOUT_MS triggers timeout error on slow call
       slowMode = true;
-      sendReq({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "t3_ping", arguments: {} } });
+      sendReq({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "t3_ping", arguments: {} },
+      });
       const timeoutCall = await waitForMsg((m) => m.id === 7, "slow tools/call timeout");
       assert.ok(timeoutCall.error, "expected timeout error on slow call");
 
@@ -777,10 +917,14 @@ rl.on("line", (line) => {
       });
     } finally {
       for (const s of primaryNotificationStreams) {
-        try { s.end(); } catch {}
+        try {
+          s.end();
+        } catch {}
       }
       for (const s of sseNotificationStreams) {
-        try { s.end(); } catch {}
+        try {
+          s.end();
+        } catch {}
       }
       primarySrv.close();
       extraHttpSrv.close();
@@ -835,7 +979,12 @@ rl.on("line", (line) => {
           toolExposure: "deferred",
           headers: { Authorization: "Bearer ag-tok", "t3-tool-exposure": "deferred" },
           sessionMcpServers: [
-            { type: "http", name: "extra-http", url: "http://127.0.0.1:5000/mcp", headers: { "x-k": "v" } },
+            {
+              type: "http",
+              name: "extra-http",
+              url: "http://127.0.0.1:5000/mcp",
+              headers: { "x-k": "v" },
+            },
             { type: "stdio", name: "chrome-use", command: "dup-should-skip" },
           ],
         }),
@@ -890,17 +1039,36 @@ rl.on("close", () => process.exit(0));
             }
           }
         });
-        shim.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: tmpRoot, mcpServers: [] } }) + "\n");
-        shim.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId: "s1", cwd: tmpRoot, mcpServers: [] } }) + "\n");
+        shim.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "session/new",
+            params: { cwd: tmpRoot, mcpServers: [] },
+          }) + "\n"
+        );
+        shim.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "session/load",
+            params: { sessionId: "s1", cwd: tmpRoot, mcpServers: [] },
+          }) + "\n"
+        );
       });
 
       for (const reqMsg of echoed) {
-        const servers = ((reqMsg.params as { mcpServers?: Array<Record<string, unknown>> })?.mcpServers) || [];
+        const servers =
+          (reqMsg.params as { mcpServers?: Array<Record<string, unknown>> })?.mcpServers || [];
         const names = servers.map((s) => s.name);
         assert.ok(names.includes("t3-code"), "expected t3-code injected");
         assert.ok(names.includes("extra-http"), "expected extra-http injected");
         assert.ok(names.includes("fae-bridge"), "expected fae-bridge stdio injected");
-        assert.equal(names.includes("chrome-use"), false, "expected profile chrome-use deduplicated");
+        assert.equal(
+          names.includes("chrome-use"),
+          false,
+          "expected profile chrome-use deduplicated"
+        );
         const t3Srv = servers.find((s) => s.name === "t3-code");
         assert.equal(t3Srv?.type, "http");
         assert.equal(t3Srv?.url, "http://127.0.0.1:43210/mcp");
@@ -1013,7 +1181,8 @@ rl.on("close", () => process.exit(0));
       });
 
       assert.ok(statusDone);
-      const agentInfo = (initResp?.result as { agentInfo?: { name?: string; version?: string } })?.agentInfo;
+      const agentInfo = (initResp?.result as { agentInfo?: { name?: string; version?: string } })
+        ?.agentInfo;
       assert.equal(agentInfo?.name, "jcode");
       assert.ok(
         agentInfo?.version?.startsWith(`${expectedVersion}+jcode.`),
@@ -1023,12 +1192,15 @@ rl.on("close", () => process.exit(0));
         agentInfo?.version || "",
         new RegExp(`^${expectedVersion.replace(/\./g, "\\.")}\\+jcode\\.\\d+\\.\\d+\\.\\d+`)
       );
-      const mcpCaps = (initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } })
-        ?.agentCapabilities?.mcpCapabilities;
+      const mcpCaps = (
+        initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } }
+      )?.agentCapabilities?.mcpCapabilities;
       assert.equal(mcpCaps?.http, true);
       assert.equal(mcpCaps?.sse, true);
 
-      const bridgeState = JSON.parse(fs.readFileSync(path.join(jcodeHome, "t3-mcp-bridge.json"), "utf8")) as {
+      const bridgeState = JSON.parse(
+        fs.readFileSync(path.join(jcodeHome, "t3-mcp-bridge.json"), "utf8")
+      ) as {
         endpoint?: string;
         authorization?: string;
         toolExposure?: string;
@@ -1055,7 +1227,7 @@ rl.on("close", () => process.exit(0));
     }
   });
 
-  it("update subcommand resolves remote SHA, detects lockfile status in --check, and clears only jcode-t3-acp Bun cache", async () => {
+  it("update subcommand resolves remote SHA, detects lockfile status in --check, and clears only jcode-t3code-acp Bun cache", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-update-test-"));
     let remoteSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const server = http.createServer((req, res) => {
@@ -1139,9 +1311,8 @@ rl.on("close", () => process.exit(0));
       assert.equal(outCurrent.status, 0, outCurrent.stderr);
       assert.match(outCurrent.stdout, /Up to date/);
 
-      const { clearBunPackageCache, getInstalledBunCommitSha, parseUpdateArgs } = await import(
-        "../dist/lib/update.js"
-      );
+      const { clearBunPackageCache, getInstalledBunCommitSha, parseUpdateArgs } =
+        await import("../dist/commands/update.js");
       assert.equal(getInstalledBunCommitSha(tmpBun), "37e2ff6");
 
       const removed = clearBunPackageCache(tmpCache);
@@ -1239,8 +1410,10 @@ rl.on("close", () => process.exit(0));
       assert.ok(sessionId, "expected sessionId from session/new");
 
       const availableModels =
-        ((newResp.result as { models?: { availableModels?: Array<{ modelId: string }> } } | undefined)?.models
-          ?.availableModels) || [];
+        (
+          newResp.result as
+            { models?: { availableModels?: Array<{ modelId: string }> } } | undefined
+        )?.models?.availableModels || [];
       const modelSet = new Set(availableModels.map((m) => m.modelId));
 
       if (modelSet.has("gemini-4-hydrogen")) {
@@ -1256,8 +1429,13 @@ rl.on("close", () => process.exit(0));
           configId: "reasoning_effort",
           value: "low",
         });
-        assert.equal(setLowResp.error, undefined, `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`);
-        const lowConfigs = (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+        assert.equal(
+          setLowResp.error,
+          undefined,
+          `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`
+        );
+        const lowConfigs =
+          (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
         assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "gemini-4-hydrogen");
         assert.equal(lowConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "low");
 
@@ -1276,12 +1454,13 @@ rl.on("close", () => process.exit(0));
           value: "high",
         });
         assert.equal(setHighResp.error, undefined);
-        const highConfigs = (setHighResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+        const highConfigs =
+          (setHighResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
         assert.equal(highConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "high");
       }
 
-      const unsupportedCandidate = ["claude-sonnet-4.6", "gemini-pro-orchestrator-neon"].find((id) =>
-        modelSet.has(id)
+      const unsupportedCandidate = ["claude-sonnet-4.6", "gemini-pro-orchestrator-neon"].find(
+        (id) => modelSet.has(id)
       );
       if (unsupportedCandidate) {
         const switchResp = await req("session/set_config_option", {
@@ -1301,7 +1480,10 @@ rl.on("close", () => process.exit(0));
           undefined,
           `expected unsupported reasoning_effort to succeed gracefully, got: ${JSON.stringify(effortResp.error)}`
         );
-        assert.ok(Array.isArray(effortResp.result?.configOptions), "expected configOptions array on fallback");
+        assert.ok(
+          Array.isArray(effortResp.result?.configOptions),
+          "expected configOptions array on fallback"
+        );
       }
 
       const unknownResp = await req("session/set_config_option", {
@@ -1345,8 +1527,14 @@ rl.on("close", () => process.exit(0));
       "xiaomi/mimo-v2.6-pro": { id: "xiaomi/mimo-v2.6-pro", name: "MiMo-V2.6-Pro" },
       "alibaba/qwen3.8-flash": { id: "alibaba/qwen3.8-flash", name: "Qwen3.8 Flash" },
       "moonshotai/kimi-k3.1-pro": { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
-      "anthropic/claude-opus-4-6": { id: "anthropic/claude-opus-4-6", name: "Anthropic: Claude Opus 4.6 (latest)" },
-      "subquadratic/subq-savant-1.4": { id: "subquadratic/subq-savant-1.4", name: "SubQ Savant 1.4" },
+      "anthropic/claude-opus-4-6": {
+        id: "anthropic/claude-opus-4-6",
+        name: "Anthropic: Claude Opus 4.6 (latest)",
+      },
+      "subquadratic/subq-savant-1.4": {
+        id: "subquadratic/subq-savant-1.4",
+        name: "SubQ Savant 1.4",
+      },
       "meta-llama/llama-3.3-70b-instruct": {
         id: "meta-llama/llama-3.3-70b-instruct",
         name: "Llama 3.3 70B Instruct",
@@ -1390,8 +1578,8 @@ rl.on("close", () => process.exit(0));
         formatModelWithProviderLabel,
         getModelsDevCachePath,
         refreshModelsDevCache,
-      } = await import("../dist/lib/model-names.js");
-      const { readAcpConfig } = await import("../dist/lib/acp-config.js");
+      } = await import("../dist/core/model-names.js");
+      const { readAcpConfig } = await import("../dist/core/config.js");
 
       const offlineCfg = readAcpConfig(jcodeHome, { JCODE_MODELS_DEV_OFFLINE: "1" });
       assert.equal(offlineCfg.modelsDevSync, false);
@@ -1419,12 +1607,21 @@ rl.on("close", () => process.exit(0));
       assert.equal(formatModelDisplayName("kimi-k3.1-pro", resolver), "Kimi K3.1 Pro");
       assert.equal(formatModelDisplayName("z-ai/glm-5.4", resolver), "GLM-5.4");
       assert.equal(formatModelDisplayName("claude-opus-4.6", resolver), "Claude Opus 4.6");
-      assert.equal(formatModelDisplayName("claude-opus-4.6-fast", resolver), "Claude Opus 4.6 Fast");
-      assert.equal(formatModelDisplayName("subq-savant-1.4-free", resolver), "SubQ Savant 1.4 Free");
+      assert.equal(
+        formatModelDisplayName("claude-opus-4.6-fast", resolver),
+        "Claude Opus 4.6 Fast"
+      );
+      assert.equal(
+        formatModelDisplayName("subq-savant-1.4-free", resolver),
+        "SubQ Savant 1.4 Free"
+      );
       assert.equal(formatModelDisplayName("gpt-6-luna[web]", resolver), "GPT-6 Luna [web]");
       assert.equal(formatModelDisplayName("jev-1.14", resolver), "Jev 1.14");
       assert.equal(
-        formatModelWithProviderLabel(formatModelDisplayName("gemini-pro-orchestrator-neon", resolver), "AG"),
+        formatModelWithProviderLabel(
+          formatModelDisplayName("gemini-pro-orchestrator-neon", resolver),
+          "AG"
+        ),
         "Orchestrator Neon (AG)"
       );
       // Dynamic Token Casing on completely unseen models
@@ -1444,8 +1641,8 @@ rl.on("close", () => process.exit(0));
       matchesUsageHeading,
       resolveProviderId,
       resolveUsageTargetProvider,
-    } = await import("../dist/lib/providers.js");
-    const { DEFAULT_ACP_CONFIG } = await import("../dist/lib/acp-config.js");
+    } = await import("../dist/core/providers.js");
+    const { DEFAULT_ACP_CONFIG } = await import("../dist/core/config.js");
 
     const registry = buildProviderRegistry([
       { id: "zai", displayName: "Z.AI", authKind: "API key", aliases: ["z.ai", "z-ai", "zhipu"] },
@@ -1498,7 +1695,15 @@ rl.on("close", () => process.exit(0));
         [hashA, "alpha@example.com"],
         [hashB, "beta@example.com"],
       ]) {
-        const tok = path.join(t3Home, "userdata", "providers", "antigravity", hash, "antigravity-acp", "antigravity-oauth-token");
+        const tok = path.join(
+          t3Home,
+          "userdata",
+          "providers",
+          "antigravity",
+          hash,
+          "antigravity-acp",
+          "antigravity-oauth-token"
+        );
         fs.mkdirSync(path.dirname(tok), { recursive: true });
         fs.writeFileSync(
           tok,
@@ -1528,33 +1733,47 @@ rl.on("close", () => process.exit(0));
         JSON.stringify({ mode: "t3", hash: hashB, alias: "beta", email: "beta@example.com" }),
         "utf8"
       );
-      const resolvedThreadB = execFileSync(process.execPath, [cliPath, "agy-shim", "--resolve-profile"], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          JCODE_HOME: jcodeHome,
-          T3_HOME: t3Home,
-          JCODE_AG_STATE_PATH: threadStatePath,
-        },
-      }).trim();
-      assert.equal(resolvedThreadB, path.join(t3Home, "userdata", "providers", "antigravity", hashB));
+      const resolvedThreadB = execFileSync(
+        process.execPath,
+        [cliPath, "agy-shim", "--resolve-profile"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            JCODE_HOME: jcodeHome,
+            T3_HOME: t3Home,
+            JCODE_AG_STATE_PATH: threadStatePath,
+          },
+        }
+      ).trim();
+      assert.equal(
+        resolvedThreadB,
+        path.join(t3Home, "userdata", "providers", "antigravity", hashB)
+      );
 
       // 2. Native jcode mode resolves empty profile dir but still injects t3-code MCP
-      const resolvedJcode = execFileSync(process.execPath, [cliPath, "agy-shim", "--resolve-profile"], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          JCODE_HOME: jcodeHome,
-          T3_HOME: t3Home,
-          JCODE_ACCOUNT_SOURCE: "jcode",
-        },
-      }).trim();
+      const resolvedJcode = execFileSync(
+        process.execPath,
+        [cliPath, "agy-shim", "--resolve-profile"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            JCODE_HOME: jcodeHome,
+            T3_HOME: t3Home,
+            JCODE_ACCOUNT_SOURCE: "jcode",
+          },
+        }
+      ).trim();
       assert.equal(resolvedJcode, "");
 
       const bridgeStatePath = path.join(tmpRoot, "bridge.json");
       fs.writeFileSync(
         bridgeStatePath,
-        JSON.stringify({ endpoint: "http://127.0.0.1:44444/mcp", authorization: "Bearer jcode-mode" }),
+        JSON.stringify({
+          endpoint: "http://127.0.0.1:44444/mcp",
+          authorization: "Bearer jcode-mode",
+        }),
         "utf8"
       );
       fs.writeFileSync(
@@ -1597,12 +1816,21 @@ rl.on("close", () => process.exit(0));
           }
         });
         shim.stdin.write(
-          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: tmpRoot, mcpServers: [] } }) + "\n"
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "session/new",
+            params: { cwd: tmpRoot, mcpServers: [] },
+          }) + "\n"
         );
       });
-      const injectedServers =
-        ((jcodeShimOut.params as { mcpServers?: Array<{ name?: string }> })?.mcpServers || []).map((s) => s.name);
-      assert.ok(injectedServers.includes("t3-code"), "expected t3-code MCP injected even in jcode mode");
+      const injectedServers = (
+        (jcodeShimOut.params as { mcpServers?: Array<{ name?: string }> })?.mcpServers || []
+      ).map((s) => s.name);
+      assert.ok(
+        injectedServers.includes("t3-code"),
+        "expected t3-code MCP injected even in jcode mode"
+      );
 
       // 3. switch-ag best is removed; switch-ag jcode updates ag-active.json to mode=jcode
       const bestRes = spawnSync(process.execPath, [switchAgPath, "best"], {
@@ -1617,7 +1845,9 @@ rl.on("close", () => process.exit(0));
         env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
       });
       assert.equal(jcodeSw.status, 0, jcodeSw.stderr);
-      const savedActive = JSON.parse(fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")) as { mode?: string };
+      const savedActive = JSON.parse(
+        fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")
+      ) as { mode?: string };
       assert.equal(savedActive.mode, "jcode");
 
       // 4. config CLI subcommand round-trip
@@ -1653,9 +1883,24 @@ rl.on("close", () => process.exit(0));
         [hashA, "alpha@example.com", "Gemini Pro (Alpha)", "antigravity"],
         [hashB, "beta@example.com", "Gemini Plus (Beta)", "antigravity_2"],
       ]) {
-        const tok = path.join(t3Home, "userdata", "providers", "antigravity", hash, "antigravity-acp", "antigravity-oauth-token");
+        const tok = path.join(
+          t3Home,
+          "userdata",
+          "providers",
+          "antigravity",
+          hash,
+          "antigravity-acp",
+          "antigravity-oauth-token"
+        );
         fs.mkdirSync(path.dirname(tok), { recursive: true });
-        fs.writeFileSync(tok, JSON.stringify({ id_token_email: email, token: { access_token: "at", refresh_token: "rt" } }), "utf8");
+        fs.writeFileSync(
+          tok,
+          JSON.stringify({
+            id_token_email: email,
+            token: { access_token: "at", refresh_token: "rt" },
+          }),
+          "utf8"
+        );
         fs.mkdirSync(path.join(t3Home, "caches"), { recursive: true });
         fs.writeFileSync(
           path.join(t3Home, "caches", `${id}.json`),
@@ -1766,11 +2011,7 @@ rl.on("line", (line) => {
 
       // Note: omit JCODE_SHARED_DAEMON=1? Wait: without JCODE_SHARED_DAEMON=1, acp.ts also spawns `serve`!
       // Instead create a tiny `serve` no-op so we ALSO verify per-thread isolated state file!
-      fs.writeFileSync(
-        path.join(tmpRoot, "serve"),
-        `setInterval(() => {}, 10000);\n`,
-        "utf8"
-      );
+      fs.writeFileSync(path.join(tmpRoot, "serve"), `setInterval(() => {}, 10000);\n`, "utf8");
 
       const child = spawn(process.execPath, [cliPath], {
         cwd: tmpRoot,
@@ -1842,17 +2083,37 @@ rl.on("line", (line) => {
         };
         const sid = result.sessionId;
 
-        const agModel = result.models.availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
+        const agModel = result.models.availableModels.find(
+          (m) => m.modelId === "gemini-4-hydrogen"
+        );
         assert.ok(agModel);
         assert.equal(agModel.name, "Gemini 4 Hydrogen");
-        assert.equal(agModel._meta, undefined, "Models omit static _meta so T3 discovers Provider/Account options");
+        assert.equal(
+          agModel._meta,
+          undefined,
+          "Models omit static _meta so T3 discovers Provider/Account options"
+        );
         const glmMatches = result.models.availableModels.filter((m) => m.modelId === "glm-5.4");
-        assert.equal(glmMatches.length, 1, "Same model slug across OpenRouter and Z.AI must merge into one entry");
+        assert.equal(
+          glmMatches.length,
+          1,
+          "Same model slug across OpenRouter and Z.AI must merge into one entry"
+        );
         assert.equal(glmMatches[0].name, "GLM-5.4");
-        assert.ok(result.models.availableModels.some((m) => m.modelId === "qwen3:32b" && m.name === "Qwen3:32B"));
         assert.ok(
-          result.models.availableModels.some((m) => m.modelId === "gemini-pro-orchestrator-neon" && m.name === "Orchestrator Neon") ||
-            result.models.availableModels.some((m) => m.modelId === "gemini-pro-orchestrator-neon" && m.name === "Gemini Pro Orchestrator Neon")
+          result.models.availableModels.some(
+            (m) => m.modelId === "qwen3:32b" && m.name === "Qwen3:32B"
+          )
+        );
+        assert.ok(
+          result.models.availableModels.some(
+            (m) => m.modelId === "gemini-pro-orchestrator-neon" && m.name === "Orchestrator Neon"
+          ) ||
+            result.models.availableModels.some(
+              (m) =>
+                m.modelId === "gemini-pro-orchestrator-neon" &&
+                m.name === "Gemini Pro Orchestrator Neon"
+            )
         );
 
         const provOpt = result.configOptions.find((c) => c.id === "provider");
@@ -1886,7 +2147,9 @@ rl.on("line", (line) => {
         assert.equal(setAccCfg.find((c) => c.id === "account")?.currentValue, `t3:${hashB}`);
 
         // Global ag-active.json must remain untouched (hashA) for per-thread isolation!
-        const globalAfter = JSON.parse(fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")) as { hash?: string };
+        const globalAfter = JSON.parse(
+          fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")
+        ) as { hash?: string };
         assert.equal(globalAfter.hash, hashA);
 
         // Switch to merged model "glm-5.4" -> shows Provider options [OpenRouter, Z.AI], hides Account
@@ -1897,7 +2160,11 @@ rl.on("line", (line) => {
         });
         const glmCfg = (setGlm.result?.configOptions as typeof result.configOptions) || [];
         assert.equal(glmCfg.find((c) => c.id === "model")?.currentValue, "glm-5.4");
-        assert.equal(glmCfg.find((c) => c.id === "account"), undefined, "Account must not appear on non-Antigravity model");
+        assert.equal(
+          glmCfg.find((c) => c.id === "account"),
+          undefined,
+          "Account must not appear on non-Antigravity model"
+        );
         const glmProv = glmCfg.find((c) => c.id === "provider");
         assert.ok(glmProv, "expected Provider option on glm-5.4");
         assert.equal(glmProv.currentValue, "openrouter");
@@ -1986,14 +2253,19 @@ rl.on("line", (line) => {
         assert.ok(updates.length > updatesBefore);
         const cfgUpdate = updates
           .slice(updatesBefore)
-          .find((u) => (u.params?.update as { sessionUpdate?: string })?.sessionUpdate === "config_option_update");
+          .find(
+            (u) =>
+              (u.params?.update as { sessionUpdate?: string })?.sessionUpdate ===
+              "config_option_update"
+          );
         assert.ok(cfgUpdate);
         const glmAfterDisable = await req("session/set_config_option", {
           sessionId: sid,
           configId: "model",
           value: "glm-5.4",
         });
-        const glmAfterCfg = (glmAfterDisable.result?.configOptions as typeof result.configOptions) || [];
+        const glmAfterCfg =
+          (glmAfterDisable.result?.configOptions as typeof result.configOptions) || [];
         assert.deepEqual(
           glmAfterCfg.find((c) => c.id === "provider")?.options?.map((o) => o.value),
           ["openrouter"]
@@ -2013,25 +2285,41 @@ rl.on("line", (line) => {
           .readFileSync(logFile, "utf8")
           .trim()
           .split(/\r?\n/)
-          .map((l) => JSON.parse(l) as { method?: string; params?: { configId?: string; value?: string } });
+          .map(
+            (l) =>
+              JSON.parse(l) as { method?: string; params?: { configId?: string; value?: string } }
+          );
         assert.equal(
-          logged.some((m) => m.method === "session/set_config_option" && m.params?.configId === "account"),
+          logged.some(
+            (m) => m.method === "session/set_config_option" && m.params?.configId === "account"
+          ),
           false,
           "account option must be handled locally and never forwarded to jcode"
         );
         assert.equal(
-          logged.some((m) => m.method === "session/set_config_option" && m.params?.configId === "provider"),
+          logged.some(
+            (m) => m.method === "session/set_config_option" && m.params?.configId === "provider"
+          ),
           false,
           "provider option must be rewritten to model=provider:target before reaching jcode"
         );
         assert.ok(
-          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "openrouter:z-ai/glm-5.4")
+          logged.some(
+            (m) =>
+              m.method === "session/set_config_option" &&
+              m.params?.value === "openrouter:z-ai/glm-5.4"
+          )
         );
         assert.ok(
-          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "zai:glm-5.4")
+          logged.some(
+            (m) => m.method === "session/set_config_option" && m.params?.value === "zai:glm-5.4"
+          )
         );
         assert.ok(
-          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "ollama:qwen3:32b")
+          logged.some(
+            (m) =>
+              m.method === "session/set_config_option" && m.params?.value === "ollama:qwen3:32b"
+          )
         );
         assert.equal(
           logged.filter((m) => m.method === "session/prompt").length,

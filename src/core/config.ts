@@ -66,7 +66,9 @@ function readPersistedConfig(jcodeDir: string): AcpConfig {
       disabledProviders: normalizeProviderIdList(raw.disabledProviders),
       providerOrder: normalizeProviderIdList(raw.providerOrder),
       modelsDevSync:
-        typeof raw.modelsDevSync === "boolean" ? raw.modelsDevSync : DEFAULT_ACP_CONFIG.modelsDevSync,
+        typeof raw.modelsDevSync === "boolean"
+          ? raw.modelsDevSync
+          : DEFAULT_ACP_CONFIG.modelsDevSync,
     };
   } catch {
     return {
@@ -120,7 +122,7 @@ export function updateAcpConfig(
   const next: AcpConfig = {
     accountSource:
       patch.accountSource !== undefined
-        ? normalizeAccountSource(patch.accountSource) ?? current.accountSource
+        ? (normalizeAccountSource(patch.accountSource) ?? current.accountSource)
         : current.accountSource,
     enabledProviders:
       patch.enabledProviders !== undefined
@@ -175,7 +177,12 @@ export function computeCatalogFingerprint(params: CatalogFingerprintParams): str
         .readdirSync(agDir, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .map((entry) => {
-          const tokPath = path.join(agDir, entry.name, "antigravity-acp", "antigravity-oauth-token");
+          const tokPath = path.join(
+            agDir,
+            entry.name,
+            "antigravity-acp",
+            "antigravity-oauth-token"
+          );
           return `${entry.name}:${getFileMtimeMs(tokPath)}`;
         })
         .sort();

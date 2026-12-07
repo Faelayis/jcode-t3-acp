@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import type { AcpConfig } from "./acp-config.js";
+import type { AcpConfig } from "./config.js";
 
 export interface JcodeProviderInfo {
   id: string;
@@ -81,19 +81,59 @@ export const DEFAULT_PROVIDER_ORDER = [
 
 // Built-in fallback metadata for providers that `jcode provider list --json` may omit (e.g. local/secondary APIs)
 const SEED_PROVIDERS: JcodeProviderInfo[] = [
-  { id: "antigravity", displayName: "Antigravity", authKind: "OAuth", aliases: ["google (antigravity)", "ag"] },
-  { id: "claude", displayName: "Anthropic", authKind: "OAuth", aliases: ["anthropic/claude", "anthropic"] },
+  {
+    id: "antigravity",
+    displayName: "Antigravity",
+    authKind: "OAuth",
+    aliases: ["google (antigravity)", "ag"],
+  },
+  {
+    id: "claude",
+    displayName: "Anthropic",
+    authKind: "OAuth",
+    aliases: ["anthropic/claude", "anthropic"],
+  },
   { id: "openai", displayName: "OpenAI", authKind: "OAuth", aliases: ["chatgpt", "gpt"] },
   { id: "openai-api", displayName: "OpenAI API", authKind: "API key", aliases: [] },
   { id: "anthropic-api", displayName: "Anthropic API", authKind: "API key", aliases: [] },
-  { id: "copilot", displayName: "Copilot", authKind: "device code", aliases: ["github copilot", "github"] },
-  { id: "opencode-go", displayName: "OpenCode Go", authKind: "API key", aliases: ["opencodego", "oc-go"] },
-  { id: "opencode", displayName: "OpenCode Zen", authKind: "API key", aliases: ["opencode-zen", "zen"] },
-  { id: "gemini", displayName: "Gemini", authKind: "OAuth", aliases: ["gemini code assist (cloud)", "google gemini"] },
+  {
+    id: "copilot",
+    displayName: "Copilot",
+    authKind: "device code",
+    aliases: ["github copilot", "github"],
+  },
+  {
+    id: "opencode-go",
+    displayName: "OpenCode Go",
+    authKind: "API key",
+    aliases: ["opencodego", "oc-go"],
+  },
+  {
+    id: "opencode",
+    displayName: "OpenCode Zen",
+    authKind: "API key",
+    aliases: ["opencode-zen", "zen"],
+  },
+  {
+    id: "gemini",
+    displayName: "Gemini",
+    authKind: "OAuth",
+    aliases: ["gemini code assist (cloud)", "google gemini"],
+  },
   { id: "gemini-api", displayName: "Gemini API", authKind: "API key", aliases: [] },
   { id: "openrouter", displayName: "OpenRouter", authKind: "API key", aliases: ["or"] },
-  { id: "zai", displayName: "Z.AI", authKind: "API key", aliases: ["z.ai", "z-ai", "zai-coding", "zhipu"] },
-  { id: "kimi", displayName: "Kimi Code", authKind: "API key", aliases: ["kimi-code", "kimi-coding", "moonshot"] },
+  {
+    id: "zai",
+    displayName: "Z.AI",
+    authKind: "API key",
+    aliases: ["z.ai", "z-ai", "zai-coding", "zhipu"],
+  },
+  {
+    id: "kimi",
+    displayName: "Kimi Code",
+    authKind: "API key",
+    aliases: ["kimi-code", "kimi-coding", "moonshot"],
+  },
   { id: "deepseek", displayName: "DeepSeek", authKind: "API key", aliases: [] },
   { id: "xai", displayName: "xAI", authKind: "API key", aliases: ["x.ai", "x-ai", "grok"] },
   { id: "grok-build", displayName: "Grok Build", authKind: "CLI", aliases: [] },
@@ -102,22 +142,57 @@ const SEED_PROVIDERS: JcodeProviderInfo[] = [
   { id: "minimax", displayName: "MiniMax", authKind: "API key", aliases: [] },
   { id: "xiaomi-mimo", displayName: "Xiaomi MiMo", authKind: "API key", aliases: ["mimo"] },
   { id: "meta-muse", displayName: "Meta Muse", authKind: "API key", aliases: ["muse"] },
-  { id: "muse-subscription", displayName: "Muse Subscription", authKind: "device code", aliases: [] },
-  { id: "alibaba-coding-plan", displayName: "Alibaba Cloud Coding Plan", authKind: "API key", aliases: ["alibaba", "bailian"] },
+  {
+    id: "muse-subscription",
+    displayName: "Muse Subscription",
+    authKind: "device code",
+    aliases: [],
+  },
+  {
+    id: "alibaba-coding-plan",
+    displayName: "Alibaba Cloud Coding Plan",
+    authKind: "API key",
+    aliases: ["alibaba", "bailian"],
+  },
   { id: "ollama", displayName: "Ollama", authKind: "local endpoint", aliases: [] },
   { id: "lmstudio", displayName: "LM Studio", authKind: "local endpoint", aliases: ["lm-studio"] },
-  { id: "jcode", displayName: "Jcode Subscription", authKind: "API key", aliases: ["subscription", "jcode-subscription"] },
-  { id: "openai-compatible", displayName: "OpenAI-compatible", authKind: "API key", aliases: ["custom", "compat"] },
-  { id: "azure", displayName: "Azure OpenAI", authKind: "API key / CLI", aliases: ["aoai", "azure-openai"] },
+  {
+    id: "jcode",
+    displayName: "Jcode Subscription",
+    authKind: "API key",
+    aliases: ["subscription", "jcode-subscription"],
+  },
+  {
+    id: "openai-compatible",
+    displayName: "OpenAI-compatible",
+    authKind: "API key",
+    aliases: ["custom", "compat"],
+  },
+  {
+    id: "azure",
+    displayName: "Azure OpenAI",
+    authKind: "API key / CLI",
+    aliases: ["aoai", "azure-openai"],
+  },
   { id: "bedrock", displayName: "Amazon Bedrock", authKind: "AWS", aliases: ["aws-bedrock"] },
   { id: "cursor", displayName: "Cursor", authKind: "CLI", aliases: [] },
   { id: "fireworks", displayName: "Fireworks AI", authKind: "API key", aliases: ["fireworks-ai"] },
-  { id: "togetherai", displayName: "Together AI", authKind: "API key", aliases: ["together", "together-ai"] },
+  {
+    id: "togetherai",
+    displayName: "Together AI",
+    authKind: "API key",
+    aliases: ["together", "together-ai"],
+  },
   { id: "deepinfra", displayName: "Deep Infra", authKind: "API key", aliases: ["deep-infra"] },
   { id: "perplexity", displayName: "Perplexity", authKind: "API key", aliases: ["pplx"] },
   { id: "cerebras", displayName: "Cerebras", authKind: "API key", aliases: [] },
   { id: "chutes", displayName: "Chutes", authKind: "API key", aliases: [] },
-  { id: "huggingface", displayName: "Hugging Face", authKind: "API key", aliases: ["hugging-face", "hf"] },
+  {
+    id: "huggingface",
+    displayName: "Hugging Face",
+    authKind: "API key",
+    aliases: ["hugging-face", "hf"],
+  },
   { id: "moonshotai", displayName: "Moonshot AI", authKind: "API key", aliases: ["moonshot-ai"] },
   { id: "nvidia-nim", displayName: "NVIDIA NIM", authKind: "API key", aliases: ["nim"] },
   { id: "novita", displayName: "Novita AI", authKind: "API key", aliases: ["novita-ai"] },
@@ -127,9 +202,7 @@ const SEED_PROVIDERS: JcodeProviderInfo[] = [
 ];
 
 function normalizeProviderKey(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "");
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
 export function loadJcodeProviders(
@@ -160,9 +233,7 @@ export function loadJcodeProviders(
       list.push({
         id,
         displayName:
-          typeof p.display_name === "string" && p.display_name.trim()
-            ? p.display_name.trim()
-            : id,
+          typeof p.display_name === "string" && p.display_name.trim() ? p.display_name.trim() : id,
         authKind: typeof p.auth_kind === "string" ? p.auth_kind.trim() : "",
         aliases: Array.isArray(p.aliases)
           ? p.aliases.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
@@ -316,7 +387,9 @@ export function getProviderMenuLabel(
 }
 
 export function filterAndOrderProviders(providerIds: string[], config: AcpConfig): string[] {
-  const unique = Array.from(new Set(providerIds.map((id) => id.trim().toLowerCase()).filter(Boolean)));
+  const unique = Array.from(
+    new Set(providerIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
+  );
   const enabledSet = new Set(config.enabledProviders.map((id) => id.toLowerCase()));
   const disabledSet = new Set(config.disabledProviders.map((id) => id.toLowerCase()));
 
@@ -346,7 +419,9 @@ export function resolveUsageTargetProvider(
   currentProviderId: string,
   registry: ProviderRegistry
 ): string {
-  const trimmed = String(arg || "").trim().toLowerCase();
+  const trimmed = String(arg || "")
+    .trim()
+    .toLowerCase();
   if (!trimmed) return currentProviderId;
   if (trimmed === "all" || trimmed === "--all") return "all";
   if (trimmed === "oc") return "opencode-go";
@@ -358,8 +433,12 @@ export function matchesUsageHeading(
   targetProviderId: string,
   registry: ProviderRegistry
 ): boolean {
-  const titleLower = String(headingTitle || "").trim().toLowerCase();
-  const targetLower = String(targetProviderId || "").trim().toLowerCase();
+  const titleLower = String(headingTitle || "")
+    .trim()
+    .toLowerCase();
+  const targetLower = String(targetProviderId || "")
+    .trim()
+    .toLowerCase();
   if (!titleLower || !targetLower) return false;
 
   if (titleLower === targetLower) return true;

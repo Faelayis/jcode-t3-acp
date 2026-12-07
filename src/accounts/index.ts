@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AccountSource } from "./acp-config.js";
-import { HOME_DIR, JCODE_DIR, T3_DIR } from "./paths.js";
+import type { AccountSource } from "../core/config.js";
+import { HOME_DIR, JCODE_DIR, T3_DIR } from "../core/paths.js";
 
 export interface AntigravityUsageWindow {
   id: string;
@@ -60,7 +60,9 @@ export function getT3AcpModelOptionsCachePath(
   return path.join(t3Dir, "caches", `acp-model-options-${hash}.json`);
 }
 
-export function loadT3AntigravityCacheMeta(t3Dir: string = T3_DIR): Map<string, T3AntigravityCacheMeta> {
+export function loadT3AntigravityCacheMeta(
+  t3Dir: string = T3_DIR
+): Map<string, T3AntigravityCacheMeta> {
   const byHash = new Map<string, T3AntigravityCacheMeta>();
 
   const settingsPath = path.join(t3Dir, "userdata", "settings.json");
@@ -117,7 +119,7 @@ export function loadT3AntigravityCacheMeta(t3Dir: string = T3_DIR): Map<string, 
           const usageLimits =
             data.usageLimits && Array.isArray(data.usageLimits.windows)
               ? data.usageLimits
-              : prev?.usageLimits ?? null;
+              : (prev?.usageLimits ?? null);
           byHash.set(hash, {
             instanceId,
             displayName,
@@ -139,7 +141,10 @@ export function deriveAlias(displayName: string | undefined, email: string): str
   if (typeof displayName === "string" && displayName.trim()) {
     const paren = displayName.match(/\(([^)]+)\)/);
     if (paren && paren[1].trim()) {
-      return paren[1].trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+      return paren[1]
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-");
     }
   }
   const local = (email || "").split("@")[0]?.trim().toLowerCase();
@@ -153,7 +158,8 @@ function parseExpiryMs(tok: { expiry?: unknown; expires_in?: unknown }): number 
   } else if (typeof tok.expiry === "number" && Number.isFinite(tok.expiry)) {
     return tok.expiry;
   }
-  const expiresIn = typeof tok.expires_in === "number" && Number.isFinite(tok.expires_in) ? tok.expires_in : 3600;
+  const expiresIn =
+    typeof tok.expires_in === "number" && Number.isFinite(tok.expires_in) ? tok.expires_in : 3600;
   return Date.now() + expiresIn * 1000;
 }
 
@@ -241,7 +247,12 @@ function readNativeAntigravityTokenInfo(
   homeDir: string = HOME_DIR,
   jcodeDir: string = JCODE_DIR
 ): NativeTokenInfo | null {
-  const standalonePath = path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const standalonePath = path.join(
+    homeDir,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token"
+  );
   if (fs.existsSync(standalonePath)) {
     try {
       const raw = JSON.parse(fs.readFileSync(standalonePath, "utf8")) as {
@@ -413,7 +424,8 @@ export function readAccountStateFile(filePath: string): ActiveAccountState | nul
     const mode = raw.mode === "jcode" ? "jcode" : "t3";
     const hash = typeof raw.hash === "string" ? raw.hash.trim() : "";
     const email = typeof raw.email === "string" ? raw.email.trim() : "";
-    const alias = typeof raw.alias === "string" ? raw.alias.trim() : mode === "jcode" ? "jcode" : "";
+    const alias =
+      typeof raw.alias === "string" ? raw.alias.trim() : mode === "jcode" ? "jcode" : "";
     if (mode === "t3" && !hash && !email) return null;
     return {
       mode,
@@ -463,7 +475,10 @@ export function findT3HashByEmail(email: string, t3Dir: string = T3_DIR): string
     if (!fs.existsSync(tokPath)) continue;
     try {
       const raw = JSON.parse(fs.readFileSync(tokPath, "utf8")) as { id_token_email?: unknown };
-      if (typeof raw.id_token_email === "string" && raw.id_token_email.trim().toLowerCase() === target) {
+      if (
+        typeof raw.id_token_email === "string" &&
+        raw.id_token_email.trim().toLowerCase() === target
+      ) {
         return entry.name;
       }
     } catch {
@@ -546,7 +561,9 @@ export function resolveActiveAntigravityAccount(params: {
       const parsed = JSON.parse(fs.readFileSync(oauthPath, "utf8")) as { email?: unknown };
       const email = typeof parsed.email === "string" ? parsed.email.trim() : "";
       if (email) {
-        const matched = options.find((o) => o.email && o.email.toLowerCase() === email.toLowerCase());
+        const matched = options.find(
+          (o) => o.email && o.email.toLowerCase() === email.toLowerCase()
+        );
         if (matched) {
           return {
             mode: matched.mode,
