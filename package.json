@@ -1,6 +1,6 @@
 {
   "name": "jcode-t3-acp",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "ACP wrapper, T3 Code MCP bridge, and Antigravity account switcher CLI for J-Code (works on Node & Bun)",
   "type": "module",
   "engines": {
