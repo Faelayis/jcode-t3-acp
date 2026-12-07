@@ -11,6 +11,7 @@ import {
 
 const REPO_SLUG = "Faelayis/jcode-t3-acp";
 const REPO_GIT_URL = "https://github.com/Faelayis/jcode-t3-acp.git";
+const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org";
 const PACKAGE_NAME = "@faelayis/jcode-t3code-acp";
 const LEGACY_PACKAGE_NAME = "jcode-t3-acp";
 const CLI_NAME = "jcode-t3code-acp";
@@ -29,7 +30,9 @@ export interface UpdateOptions {
   force: boolean;
   noSetup: boolean;
   manager: PackageManager | null;
+  github: boolean;
   ref: string;
+  tag: string;
   help: boolean;
 }
 
@@ -43,24 +46,32 @@ export interface RemoteHeadResult {
   source: "github-api" | "git-ls-remote" | "explicit-sha";
 }
 
+export interface NpmLatestResult {
+  version: string;
+  tag: string;
+  source: string;
+}
+
 interface WindowsShimGuard {
   cleanup(): void;
   rollback(): void;
 }
 
 function printUpdateHelp(): void {
-  console.log(`${CLI_NAME} update — Update global install from GitHub (bypasses Bun cache)
+  console.log(`${CLI_NAME} update — Update global install from npm (or GitHub with --github/--ref)
 
 Usage:
   ${CLI_NAME} update [options]
 
 Options:
-  --check, --dry-run   Check installed commit vs GitHub without installing
-  --force, -f          Reinstall even when installed commit matches remote
-  --no-setup           Skip re-running \`${CLI_NAME} setup\` after install
+  --check, --dry-run   Check installed version vs registry/GitHub without installing
+  --force, -f          Reinstall even when already up to date
+  --no-setup           Skip re-running \`${CLI_NAME} install\` after update
   --bun                Force Bun global update
   --npm                Force npm global update
-  --ref=<ref>          Git branch, tag, or commit SHA to install (default: main)
+  --tag=<distTag>      npm dist-tag to query when updating from npm (default: latest)
+  --github             Update from GitHub repository instead of npm registry
+  --ref=<ref>          Git branch, tag, or commit SHA to install (implies --github; default: main)
   --help, -h           Show this help`);
 }
 
@@ -71,7 +82,9 @@ export function parseUpdateArgs(args: string[]): ParseUpdateArgsResult {
     force: false,
     noSetup: false,
     manager: null,
+    github: false,
     ref: "main",
+    tag: "latest",
     help: false,
   };
 
@@ -89,6 +102,8 @@ export function parseUpdateArgs(args: string[]): ParseUpdateArgsResult {
       options.manager = "bun";
     } else if (arg === "--npm") {
       options.manager = "npm";
+    } else if (arg === "--github") {
+      options.github = true;
     } else if (arg === "--ref") {
       const next = args[i + 1];
       if (next === undefined || next.startsWith("-")) {
@@ -98,6 +113,7 @@ export function parseUpdateArgs(args: string[]): ParseUpdateArgsResult {
       if (!trimmed) {
         return { options, error: "Missing value for --ref" };
       }
+      options.github = true;
       options.ref = trimmed;
       i++;
     } else if (arg.startsWith("--ref=")) {
@@ -105,13 +121,50 @@ export function parseUpdateArgs(args: string[]): ParseUpdateArgsResult {
       if (!trimmed) {
         return { options, error: "Missing value for --ref" };
       }
+      options.github = true;
       options.ref = trimmed;
+    } else if (arg === "--tag") {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        return { options, error: "Missing value for --tag" };
+      }
+      const trimmed = next.trim();
+      if (!trimmed) {
+        return { options, error: "Missing value for --tag" };
+      }
+      options.tag = trimmed;
+      i++;
+    } else if (arg.startsWith("--tag=")) {
+      const trimmed = arg.slice("--tag=".length).trim();
+      if (!trimmed) {
+        return { options, error: "Missing value for --tag" };
+      }
+      options.tag = trimmed;
     } else {
       return { options, error: `Unknown option: ${arg}` };
     }
   }
 
   return { options };
+}
+
+/** Compare two semver strings (`-1` if a < b, `0` if equal, `1` if a > b). */
+export function compareSemver(a: string, b: string): number {
+  const parse = (ver: string) => {
+    const clean = ver.trim().replace(/^v/i, "");
+    const [core, pre = ""] = clean.split("-", 2);
+    const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+    return { major: nums[0] || 0, minor: nums[1] || 0, patch: nums[2] || 0, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true });
 }
 
 /** Return the active Bun install root directory. */
@@ -232,6 +285,34 @@ export function getInstalledPackageVersion(
     if (legacy) return legacy;
   }
   return null;
+}
+
+/** Query npm registry for the latest published version of `@faelayis/jcode-t3code-acp`. */
+export async function resolveNpmLatestVersion(tag = "latest"): Promise<NpmLatestResult> {
+  const baseUrl = (process.env.JCODE_UPDATE_REGISTRY_URL || DEFAULT_REGISTRY_URL).replace(
+    /\/+$/,
+    ""
+  );
+  const url = `${baseUrl}/${encodeURIComponent(PACKAGE_NAME)}/${encodeURIComponent(tag)}`;
+  const res = await fetch(url, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": `${CLI_NAME}/${getPackageVersion()}`,
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`npm registry returned HTTP ${res.status} for ${PACKAGE_NAME}@${tag}`);
+  }
+  const parsed = (await res.json()) as { version?: unknown };
+  if (typeof parsed.version !== "string" || !parsed.version.trim()) {
+    throw new Error(`npm registry response for ${PACKAGE_NAME}@${tag} did not include a version`);
+  }
+  return {
+    version: parsed.version.trim(),
+    tag,
+    source: baseUrl,
+  };
 }
 
 /** Resolve the latest commit SHA for a ref via GitHub API, `git ls-remote`, or an explicit SHA. */
@@ -412,6 +493,45 @@ function resolveInstalledCliPath(manager: PackageManager, bunInstallDir: string)
   return candidates[candidates.length - 1];
 }
 
+function installGlobalSpec(
+  manager: PackageManager,
+  spec: string,
+  bunBin: string | null,
+  bunInstallDir: string
+): number {
+  if (manager === "bun" && bunBin) {
+    const removedCache = clearBunPackageCache(resolveBunCacheDir(bunBin));
+    if (removedCache.length > 0) {
+      console.log(`Cleared ${removedCache.length} cached ${PACKAGE_NAME} entry(s) from Bun cache.`);
+    }
+    const shims = prepareWindowsBunShims(bunInstallDir);
+    const res = spawnSync(bunBin, ["add", "-g", "--no-cache", "--force", spec], {
+      stdio: "inherit",
+    });
+    if (res.error || res.status !== 0) {
+      shims.rollback();
+      if (res.error) {
+        console.error(`Failed to run bun add: ${res.error.message}`);
+      }
+      return res.status || 1;
+    }
+    shims.cleanup();
+    return 0;
+  }
+
+  const res = spawnSync("npm", ["install", "-g", "--force", spec], {
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+  if (res.error || res.status !== 0) {
+    if (res.error) {
+      console.error(`Failed to run npm install: ${res.error.message}`);
+    }
+    return res.status || 1;
+  }
+  return 0;
+}
+
 /** Execute `jcode-t3code-acp update` and return the process exit code. */
 export async function runUpdate(args: string[]): Promise<number> {
   const { options, error } = parseUpdateArgs(args);
@@ -432,88 +552,90 @@ export async function runUpdate(args: string[]): Promise<number> {
     return 1;
   }
 
-  let remote: RemoteHeadResult;
-  try {
-    remote = await resolveRemoteHeadSha(options.ref);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(message);
-    return 1;
-  }
-
-  const installedSha = manager === "bun" ? getInstalledBunCommitSha(bunInstallDir) : null;
   const installedVersion =
     getInstalledPackageVersion(manager, bunInstallDir) || getPackageVersion();
-  const shortRemote = remote.sha.slice(0, 7);
-  const spec = `github:${REPO_SLUG}#${remote.sha}`;
-  const upToDate = Boolean(
-    installedSha && (remote.sha.startsWith(installedSha) || installedSha.startsWith(remote.sha))
-  );
 
-  if (options.check) {
-    const installedLine = installedSha
-      ? `v${installedVersion} (${installedSha})`
-      : `v${installedVersion}`;
-    console.log(`Manager:      ${manager}`);
-    console.log(`Ref:          ${options.ref}`);
-    console.log(`Installed:    ${installedLine}`);
-    console.log(`Remote:       ${shortRemote} (via ${remote.source})`);
-    console.log(`Status:       ${upToDate ? "Up to date" : "Update available"}`);
-    console.log(`Install spec: ${spec}`);
-    return 0;
+  let spec: string;
+  let remoteLabel: string;
+  let upToDate = false;
+
+  if (options.github) {
+    let remote: RemoteHeadResult;
+    try {
+      remote = await resolveRemoteHeadSha(options.ref);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(message);
+      return 1;
+    }
+    const installedSha = manager === "bun" ? getInstalledBunCommitSha(bunInstallDir) : null;
+    const shortRemote = remote.sha.slice(0, 7);
+    spec = `github:${REPO_SLUG}#${remote.sha}`;
+    remoteLabel = shortRemote;
+    upToDate = Boolean(
+      installedSha && (remote.sha.startsWith(installedSha) || installedSha.startsWith(remote.sha))
+    );
+
+    if (options.check) {
+      const installedLine = installedSha
+        ? `v${installedVersion} (${installedSha})`
+        : `v${installedVersion}`;
+      console.log(`Source:       github (${options.ref})`);
+      console.log(`Manager:      ${manager}`);
+      console.log(`Installed:    ${installedLine}`);
+      console.log(`Remote:       ${shortRemote} (via ${remote.source})`);
+      console.log(`Status:       ${upToDate ? "Up to date" : "Update available"}`);
+      console.log(`Install spec: ${spec}`);
+      return 0;
+    }
+  } else {
+    let latest: NpmLatestResult;
+    try {
+      latest = await resolveNpmLatestVersion(options.tag);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`${message}. Pass --github to update directly from GitHub.`);
+      return 1;
+    }
+    spec = `${PACKAGE_NAME}@${latest.version}`;
+    remoteLabel = `v${latest.version}`;
+    upToDate = compareSemver(installedVersion, latest.version) >= 0;
+
+    if (options.check) {
+      console.log(`Source:       npm (${latest.tag})`);
+      console.log(`Manager:      ${manager}`);
+      console.log(`Installed:    v${installedVersion}`);
+      console.log(`Latest:       v${latest.version}`);
+      console.log(`Status:       ${upToDate ? "Up to date" : "Update available"}`);
+      console.log(`Install spec: ${spec}`);
+      return 0;
+    }
   }
 
   if (upToDate && !options.force) {
     console.log(
-      `${CLI_NAME} is already up to date (v${installedVersion} @ ${shortRemote}). Use --force to reinstall.`
+      `${CLI_NAME} is already up to date (v${installedVersion} @ ${remoteLabel}). Use --force to reinstall.`
     );
     return 0;
   }
 
-  if (manager === "bun" && bunBin) {
-    const removedCache = clearBunPackageCache(resolveBunCacheDir(bunBin));
-    if (removedCache.length > 0) {
-      console.log(`Cleared ${removedCache.length} cached ${PACKAGE_NAME} entry(s) from Bun cache.`);
-    }
-    const shims = prepareWindowsBunShims(bunInstallDir);
-    const res = spawnSync(bunBin, ["add", "-g", "--no-cache", "--force", spec], {
-      stdio: "inherit",
-    });
-    if (res.error || res.status !== 0) {
-      shims.rollback();
-      if (res.error) {
-        console.error(`Failed to run bun add: ${res.error.message}`);
-      }
-      return res.status || 1;
-    }
-    shims.cleanup();
-  } else {
-    const res = spawnSync("npm", ["install", "-g", "--force", spec], {
-      stdio: "inherit",
-      shell: process.platform === "win32",
-    });
-    if (res.error || res.status !== 0) {
-      if (res.error) {
-        console.error(`Failed to run npm install: ${res.error.message}`);
-      }
-      return res.status || 1;
-    }
-  }
+  const installStatus = installGlobalSpec(manager, spec, bunBin, bunInstallDir);
+  if (installStatus !== 0) return installStatus;
 
   if (!options.noSetup) {
     const freshCliPath = resolveInstalledCliPath(manager, bunInstallDir);
-    const setupRes = spawnSync(resolvePreferredRuntime(), [freshCliPath, "setup"], {
+    const setupRes = spawnSync(resolvePreferredRuntime(), [freshCliPath, "install"], {
       stdio: "inherit",
     });
     if (setupRes.error || setupRes.status !== 0) {
       if (setupRes.error) {
-        console.error(`Failed to run setup: ${setupRes.error.message}`);
+        console.error(`Failed to run install: ${setupRes.error.message}`);
       }
       return setupRes.status || 1;
     }
   }
 
   const newVersion = getInstalledPackageVersion(manager, bunInstallDir) || installedVersion;
-  console.log(`Updated ${PACKAGE_NAME} -> v${newVersion} (${shortRemote}) via ${manager}.`);
+  console.log(`Updated ${PACKAGE_NAME} -> v${newVersion} (${remoteLabel}) via ${manager}.`);
   return 0;
 }

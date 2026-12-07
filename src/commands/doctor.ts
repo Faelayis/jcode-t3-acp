@@ -13,8 +13,37 @@ import {
   JCODE_BIN,
   JCODE_DIR,
   T3_DIR,
+  getPackageVersion,
+  isWindowsBatchShim,
+  resolveCommandOnPath,
   resolvePreferredRuntime,
 } from "../core/paths.js";
+
+function readT3ConfiguredCommand(t3SettingsPath: string): string {
+  try {
+    if (!fs.existsSync(t3SettingsPath)) return "(settings.json missing)";
+    const parsed = JSON.parse(fs.readFileSync(t3SettingsPath, "utf8")) as {
+      providerInstances?: {
+        jcode?: {
+          config?: {
+            commandPath?: unknown;
+            commandArgs?: unknown;
+          };
+        };
+      };
+    };
+    const cfg = parsed?.providerInstances?.jcode?.config;
+    if (!cfg || typeof cfg.commandPath !== "string" || !cfg.commandPath.trim()) {
+      return "(not configured — run jcode-t3code-acp install)";
+    }
+    const args = Array.isArray(cfg.commandArgs)
+      ? cfg.commandArgs.filter((a): a is string => typeof a === "string")
+      : [];
+    return args.length > 0 ? `${cfg.commandPath} ${args.join(" ")}` : cfg.commandPath;
+  } catch {
+    return "(unreadable settings.json)";
+  }
+}
 
 export function runDoctor(): void {
   const t3SettingsPath = path.join(T3_DIR, "userdata", "settings.json");
@@ -46,17 +75,34 @@ export function runDoctor(): void {
         ? `exclude [${acpConfig.disabledProviders.join(", ")}]`
         : "all authenticated";
 
+  const cliBin = resolveCommandOnPath("jcode-t3code-acp", process.env);
+  const cliBinStatus = !cliBin
+    ? "(not on PATH — using explicit runtime path)"
+    : isWindowsBatchShim(cliBin)
+      ? `${cliBin} (Windows .cmd shim — Bun recommended for bare CLI)`
+      : cliBin;
+  const bridgeBin = resolveCommandOnPath("jcode-t3code-mcp-bridge", process.env);
+  const bridgeBinStatus = !bridgeBin
+    ? "(not on PATH)"
+    : isWindowsBatchShim(bridgeBin)
+      ? `${bridgeBin} (Windows .cmd shim)`
+      : bridgeBin;
+
   const checks: Array<[string, string]> = [
+    ["Package", `@faelayis/jcode-t3code-acp v${getPackageVersion()}`],
     [
       "Runtime",
       `${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`} (${process.execPath})`,
     ],
     ["Preferred Runtime", resolvePreferredRuntime()],
+    ["jcode-t3code-acp", cliBinStatus],
+    ["jcode-t3code-mcp", bridgeBinStatus],
+    ["T3 ACP Command", readT3ConfiguredCommand(t3SettingsPath)],
     ["JCODE_BIN", `${JCODE_BIN} (${fs.existsSync(JCODE_BIN) ? "found" : "on PATH / check"})`],
     ["AGY_BIN", `${AGY_BIN} (${fs.existsSync(AGY_BIN) ? "found" : "on PATH / check"})`],
     [
       "AGY_SHIM",
-      `${AGY_SHIM_PATH} (${fs.existsSync(AGY_SHIM_PATH) ? "installed" : "missing — run setup"})`,
+      `${AGY_SHIM_PATH} (${fs.existsSync(AGY_SHIM_PATH) ? "installed" : "missing — run install"})`,
     ],
     [
       "Account Source",

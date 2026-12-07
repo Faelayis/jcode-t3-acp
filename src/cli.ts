@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runConfig } from "./commands/config.js";
 import { runDoctor } from "./commands/doctor.js";
-import { runClear, runSetup } from "./commands/setup.js";
+import { runClear, runInstall, runSetup } from "./commands/setup.js";
+import { runUninstall } from "./commands/uninstall.js";
 import { runUpdate } from "./commands/update.js";
 import { getPackageVersion } from "./core/paths.js";
 
@@ -17,10 +18,12 @@ function printHelp(): void {
 
 Usage:
   jcode-t3code-acp              Run ACP wrapper over stdio (used by T3 Code)
-  jcode-t3code-acp setup        Configure T3 Code settings.json & ~/.jcode/mcp.json
-                                [--source=auto|t3|jcode] [--no-models-dev]
+  jcode-t3code-acp install      Configure T3 Code settings.json, ~/.jcode/mcp.json, & agy-shim
+                                [--source=auto|t3|jcode] [--no-models-dev] [--use-runtime-path]
+  jcode-t3code-acp setup        Alias for install
+  jcode-t3code-acp uninstall    Remove T3 Code & MCP wiring [--purge] [--dry-run]
   jcode-t3code-acp config       Manage account source, provider filters, & models.dev sync
-  jcode-t3code-acp update       Update global install & re-run setup
+  jcode-t3code-acp update       Update global install from npm (or --github) & re-run install
   jcode-t3code-acp clear        Clear J-Code & T3 Code model/account caches
   jcode-t3code-acp doctor       Check runtime, binaries, accounts, and config paths
   jcode-t3code-acp mcp-bridge   Run T3 Code HTTP->stdio MCP bridge
@@ -40,8 +43,18 @@ if (cmd === "--version" || cmd === "-v") {
   process.exit(0);
 }
 
+if (cmd === "install") {
+  await runInstall(args.slice(1));
+  process.exit(0);
+}
+
 if (cmd === "setup") {
   await runSetup(args.slice(1));
+  process.exit(0);
+}
+
+if (cmd === "uninstall" || cmd === "remove") {
+  runUninstall(args.slice(1));
   process.exit(0);
 }
 

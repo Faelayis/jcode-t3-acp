@@ -36,10 +36,11 @@
     "typecheck": "tsc --noEmit",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "test": "node --test tests/smoke.test.ts",
+    "test": "node --test tests/smoke.test.ts tests/setup-and-update.test.ts",
     "test:bun": "bun test tests",
     "check": "bun run format:check && bun run typecheck && bun run build && bun run test:bun && npm test",
     "changelog": "bun scripts/generate-changelog.ts --changelog=CHANGELOG.md",
+    "postinstall": "node -e \"import('node:fs').then((fs)=>fs.existsSync('./dist/commands/postinstall.js')?import('./dist/commands/postinstall.js').then((m)=>m.runPostinstall()):undefined)\"",
     "prepublishOnly": "bun run clean && bun run build"
   },
   "keywords": [

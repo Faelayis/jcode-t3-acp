@@ -16,6 +16,38 @@ const cliPath = path.join(rootDir, "dist", "cli.js");
 const bridgePath = path.join(rootDir, "dist", "bridge", "mcp-bridge.js");
 const switchAgPath = path.join(rootDir, "dist", "accounts", "switch-ag.js");
 
+function hasExecutable(envVar: string, winSubpath: string[], unixNames: string[]): boolean {
+  const candidates = [
+    process.env[envVar],
+    ...(process.platform === "win32"
+      ? [
+          path.join(
+            process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+            ...winSubpath
+          ),
+        ]
+      : unixNames.map((n) => (n.startsWith("~/") ? path.join(os.homedir(), n.slice(2)) : n))),
+  ].filter((c): c is string => Boolean(c));
+  for (const bin of candidates) {
+    try {
+      const res = spawnSync(bin, ["--version"], { stdio: "ignore", timeout: 3000 });
+      if (res.status === 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
+const hasJcode = hasExecutable(
+  "JCODE_BIN",
+  ["jcode", "bin", "jcode.exe"],
+  ["~/.local/bin/jcode", "/usr/local/bin/jcode", "jcode"]
+);
+const hasAgy = hasExecutable(
+  "AGY_BIN",
+  ["agy", "bin", "agy.exe"],
+  ["~/.local/bin/agy", "/usr/local/bin/agy", "agy"]
+);
+
 describe("jcode-t3code-acp CLI", () => {
   it("prints help and version", () => {
     const help = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
@@ -114,247 +146,250 @@ describe("jcode-t3code-acp CLI", () => {
     assert.ok(pingResp);
   });
 
-  it("acp wrapper formats effort options in Title Case, discovers project skills/commands, and handles /status & /reload", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-test-"));
-    try {
-      const writeSkill = (rel: string, content: string) => {
-        const full = path.join(tmpDir, rel);
-        fs.mkdirSync(path.dirname(full), { recursive: true });
-        fs.writeFileSync(full, content, "utf8");
-      };
-      writeSkill(
-        ".agents/skills/demo-agent/SKILL.md",
-        "---\nname: demo-agent\ndescription: Demo agent skill\n---\nbody\n"
-      );
-      writeSkill(
-        ".claude/commands/demo-cmd.md",
-        "---\ndescription: Demo claude command\n---\nbody\n"
-      );
-      writeSkill(
-        ".cursor/skills/demo-cursor/SKILL.md",
-        "---\nname: demo-cursor\ndescription: Demo cursor skill\n---\nbody\n"
-      );
-      writeSkill(
-        ".opencode/skills/demo-opencode/SKILL.md",
-        "---\nname: demo-opencode\ndescription: Demo opencode skill\n---\nbody\n"
-      );
+  (hasJcode ? it : it.skip)(
+    "acp wrapper formats effort options in Title Case, discovers project skills/commands, and handles /status & /reload",
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-test-"));
+      try {
+        const writeSkill = (rel: string, content: string) => {
+          const full = path.join(tmpDir, rel);
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, content, "utf8");
+        };
+        writeSkill(
+          ".agents/skills/demo-agent/SKILL.md",
+          "---\nname: demo-agent\ndescription: Demo agent skill\n---\nbody\n"
+        );
+        writeSkill(
+          ".claude/commands/demo-cmd.md",
+          "---\ndescription: Demo claude command\n---\nbody\n"
+        );
+        writeSkill(
+          ".cursor/skills/demo-cursor/SKILL.md",
+          "---\nname: demo-cursor\ndescription: Demo cursor skill\n---\nbody\n"
+        );
+        writeSkill(
+          ".opencode/skills/demo-opencode/SKILL.md",
+          "---\nname: demo-opencode\ndescription: Demo opencode skill\n---\nbody\n"
+        );
 
-      const child = spawn(process.execPath, [cliPath], {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
-      });
-
-      let sessionResp: Record<string, unknown> | undefined;
-      let sessionId: string | undefined;
-      let commandsUpdate: Array<{ name: string; description?: string }> | undefined;
-      let statusText = "";
-      let statusDone = false;
-      let versionText = "";
-      let versionDone = false;
-
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.kill();
-          reject(new Error("ACP wrapper test timed out"));
-        }, 20000);
-
-        let buf = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          buf += chunk.toString();
-          const lines = buf.split(/\r?\n/);
-          buf = lines.pop() || "";
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const msg = JSON.parse(line) as Record<string, unknown>;
-            if (msg.id === 1) {
-              child.stdin.write(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 2,
-                  method: "session/new",
-                  params: { cwd: tmpDir, mcpServers: [] },
-                }) + "\n"
-              );
-            } else if (msg.id === 2) {
-              sessionResp = msg;
-              const sid = (msg.result as { sessionId?: string })?.sessionId;
-              sessionId = sid;
-              if (sid) {
-                child.stdin.write(
-                  JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: 3,
-                    method: "session/prompt",
-                    params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
-                  }) + "\n"
-                );
-              }
-            } else if (msg.id === 3) {
-              statusDone = true;
-              if (sessionId) {
-                child.stdin.write(
-                  JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: 4,
-                    method: "session/prompt",
-                    params: { sessionId, prompt: [{ type: "text", text: "/version" }] },
-                  }) + "\n"
-                );
-              }
-            } else if (msg.id === 4) {
-              versionDone = true;
-            } else if (msg.method === "session/update") {
-              const upd = (msg.params as { update?: Record<string, unknown> })?.update;
-              if (upd?.sessionUpdate === "available_commands_update") {
-                commandsUpdate = upd.availableCommands as Array<{
-                  name: string;
-                  description?: string;
-                }>;
-              } else if (upd?.sessionUpdate === "agent_message_chunk") {
-                const text = (upd.content as { text?: string })?.text;
-                if (typeof text === "string") {
-                  if (!statusDone) statusText += text;
-                  else versionText += text;
-                }
-              }
-            }
-            if (sessionResp && commandsUpdate && statusDone && versionDone) {
-              clearTimeout(timer);
-              child.stdin.end();
-              child.kill();
-              resolve();
-            }
-          }
+        const child = spawn(process.execPath, [cliPath], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
         });
 
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: { protocolVersion: 1, clientCapabilities: {} },
-          }) + "\n"
-        );
-      });
+        let sessionResp: Record<string, unknown> | undefined;
+        let sessionId: string | undefined;
+        let commandsUpdate: Array<{ name: string; description?: string }> | undefined;
+        let statusText = "";
+        let statusDone = false;
+        let versionText = "";
+        let versionDone = false;
 
-      assert.ok(sessionResp, "expected session/new response");
-      const modelsBlock = (
-        sessionResp.result as {
-          models?: { availableModels?: Array<{ modelId: string; name: string }> };
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error("ACP wrapper test timed out"));
+          }, 20000);
+
+          let buf = "";
+          child.stdout.on("data", (chunk: Buffer) => {
+            buf += chunk.toString();
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line) as Record<string, unknown>;
+              if (msg.id === 1) {
+                child.stdin.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "session/new",
+                    params: { cwd: tmpDir, mcpServers: [] },
+                  }) + "\n"
+                );
+              } else if (msg.id === 2) {
+                sessionResp = msg;
+                const sid = (msg.result as { sessionId?: string })?.sessionId;
+                sessionId = sid;
+                if (sid) {
+                  child.stdin.write(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 3,
+                      method: "session/prompt",
+                      params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
+                    }) + "\n"
+                  );
+                }
+              } else if (msg.id === 3) {
+                statusDone = true;
+                if (sessionId) {
+                  child.stdin.write(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 4,
+                      method: "session/prompt",
+                      params: { sessionId, prompt: [{ type: "text", text: "/version" }] },
+                    }) + "\n"
+                  );
+                }
+              } else if (msg.id === 4) {
+                versionDone = true;
+              } else if (msg.method === "session/update") {
+                const upd = (msg.params as { update?: Record<string, unknown> })?.update;
+                if (upd?.sessionUpdate === "available_commands_update") {
+                  commandsUpdate = upd.availableCommands as Array<{
+                    name: string;
+                    description?: string;
+                  }>;
+                } else if (upd?.sessionUpdate === "agent_message_chunk") {
+                  const text = (upd.content as { text?: string })?.text;
+                  if (typeof text === "string") {
+                    if (!statusDone) statusText += text;
+                    else versionText += text;
+                  }
+                }
+              }
+              if (sessionResp && commandsUpdate && statusDone && versionDone) {
+                clearTimeout(timer);
+                child.stdin.end();
+                child.kill();
+                resolve();
+              }
+            }
+          });
+
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: { protocolVersion: 1, clientCapabilities: {} },
+            }) + "\n"
+          );
+        });
+
+        assert.ok(sessionResp, "expected session/new response");
+        const modelsBlock = (
+          sessionResp.result as {
+            models?: { availableModels?: Array<{ modelId: string; name: string }> };
+          }
+        )?.models;
+        const availableModels = modelsBlock?.availableModels || [];
+        assert.ok(availableModels.length > 0, "expected availableModels");
+        const modelIds = availableModels.map((m) => m.modelId);
+        assert.equal(
+          new Set(modelIds).size,
+          modelIds.length,
+          "expected deduplicated unified model IDs"
+        );
+        const firstIndex = (id: string) => modelIds.indexOf(id);
+        const g4Idx = firstIndex("gemini-4-hydrogen");
+        const oaiIdx = firstIndex("gpt-6-luna");
+        const cpIdx = firstIndex("claude-sonnet-4.6");
+        if (g4Idx >= 0 && oaiIdx >= 0)
+          assert.ok(g4Idx < oaiIdx, "expected antigravity primary before openai primary");
+        if (oaiIdx >= 0 && cpIdx >= 0)
+          assert.ok(oaiIdx < cpIdx, "expected openai primary before copilot primary");
+        const g3Idx = firstIndex("gemini-3-flash");
+        const g25Idx = firstIndex("gemini-2.5-flash");
+        if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
+        if (g3Idx >= 0 && g25Idx >= 0)
+          assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
+        const g4Model = availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
+        if (g4Model) {
+          assert.equal(g4Model.name, "Gemini 4 Hydrogen");
         }
-      )?.models;
-      const availableModels = modelsBlock?.availableModels || [];
-      assert.ok(availableModels.length > 0, "expected availableModels");
-      const modelIds = availableModels.map((m) => m.modelId);
-      assert.equal(
-        new Set(modelIds).size,
-        modelIds.length,
-        "expected deduplicated unified model IDs"
-      );
-      const firstIndex = (id: string) => modelIds.indexOf(id);
-      const g4Idx = firstIndex("gemini-4-hydrogen");
-      const oaiIdx = firstIndex("gpt-6-luna");
-      const cpIdx = firstIndex("claude-sonnet-4.6");
-      if (g4Idx >= 0 && oaiIdx >= 0)
-        assert.ok(g4Idx < oaiIdx, "expected antigravity primary before openai primary");
-      if (oaiIdx >= 0 && cpIdx >= 0)
-        assert.ok(oaiIdx < cpIdx, "expected openai primary before copilot primary");
-      const g3Idx = firstIndex("gemini-3-flash");
-      const g25Idx = firstIndex("gemini-2.5-flash");
-      if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
-      if (g3Idx >= 0 && g25Idx >= 0)
-        assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
-      const g4Model = availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
-      if (g4Model) {
-        assert.equal(g4Model.name, "Gemini 4 Hydrogen");
-      }
-      const glm54 = availableModels.find((m) => m.modelId === "glm-5.4");
-      if (glm54) {
-        assert.equal(glm54.name, "GLM-5.4");
-      }
-      const gpt6Luna = availableModels.find((m) => m.modelId === "gpt-6-luna");
-      if (gpt6Luna) {
-        assert.equal(gpt6Luna.name, "GPT-6 Luna");
-      }
-      for (const m of availableModels) {
-        assert.match(
-          m.name,
-          /^(?:[A-Z0-9]|o\d)/,
-          `expected capitalized model display name, got "${m.name}"`
-        );
-        assert.ok(
-          !m.name.includes("_"),
-          `unexpected raw underscore in model display name "${m.name}"`
-        );
-        assert.doesNotMatch(
-          m.name,
-          /\((?:AG|OAI|OAI API|Copilot|OC Go|OC Zen|OR|Z\.AI)\)$/,
-          `unexpected provider suffix on model display name "${m.name}"`
-        );
-      }
-      const configOptions =
-        (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions ||
-        [];
-      const providerOpt = configOptions.find((o) => o.id === "provider");
-      assert.ok(providerOpt, "expected provider configOption");
-      assert.equal(providerOpt.name, "Provider");
-      assert.equal(providerOpt.category, "model_config");
-      const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
-      assert.ok(effortOpt, "expected reasoning_effort configOption");
-      assert.equal(effortOpt.name, "Reasoning Effort");
-      const effortOptions = (effortOpt.options as Array<{ value: string; name: string }>) || [];
-      assert.ok(effortOptions.length > 0, "expected at least one effort option");
-      for (const opt of effortOptions) {
-        assert.match(opt.name, /^[A-Z]/, `expected Title Case effort label, got "${opt.name}"`);
-        assert.notEqual(
-          opt.name,
-          opt.name.toLowerCase(),
-          `expected non-lowercase label for "${opt.value}"`
-        );
-        if (opt.value === "xhigh") assert.equal(opt.name, "Extra High");
-        if (opt.value === "xlow") assert.equal(opt.name, "Extra Low");
-      }
+        const glm54 = availableModels.find((m) => m.modelId === "glm-5.4");
+        if (glm54) {
+          assert.equal(glm54.name, "GLM-5.4");
+        }
+        const gpt6Luna = availableModels.find((m) => m.modelId === "gpt-6-luna");
+        if (gpt6Luna) {
+          assert.equal(gpt6Luna.name, "GPT-6 Luna");
+        }
+        for (const m of availableModels) {
+          assert.match(
+            m.name,
+            /^(?:[A-Z0-9]|o\d)/,
+            `expected capitalized model display name, got "${m.name}"`
+          );
+          assert.ok(
+            !m.name.includes("_"),
+            `unexpected raw underscore in model display name "${m.name}"`
+          );
+          assert.doesNotMatch(
+            m.name,
+            /\((?:AG|OAI|OAI API|Copilot|OC Go|OC Zen|OR|Z\.AI)\)$/,
+            `unexpected provider suffix on model display name "${m.name}"`
+          );
+        }
+        const configOptions =
+          (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })
+            ?.configOptions || [];
+        const providerOpt = configOptions.find((o) => o.id === "provider");
+        assert.ok(providerOpt, "expected provider configOption");
+        assert.equal(providerOpt.name, "Provider");
+        assert.equal(providerOpt.category, "model_config");
+        const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
+        assert.ok(effortOpt, "expected reasoning_effort configOption");
+        assert.equal(effortOpt.name, "Reasoning Effort");
+        const effortOptions = (effortOpt.options as Array<{ value: string; name: string }>) || [];
+        assert.ok(effortOptions.length > 0, "expected at least one effort option");
+        for (const opt of effortOptions) {
+          assert.match(opt.name, /^[A-Z]/, `expected Title Case effort label, got "${opt.name}"`);
+          assert.notEqual(
+            opt.name,
+            opt.name.toLowerCase(),
+            `expected non-lowercase label for "${opt.value}"`
+          );
+          if (opt.value === "xhigh") assert.equal(opt.name, "Extra High");
+          if (opt.value === "xlow") assert.equal(opt.name, "Extra Low");
+        }
 
-      assert.ok(commandsUpdate, "expected available_commands_update");
-      const names = new Set(commandsUpdate.map((c) => c.name));
-      for (const cmd of [
-        "status",
-        "help",
-        "reload",
-        "clear",
-        "skills",
-        "provider",
-        "ag",
-        "usage",
-      ]) {
-        assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
-      }
-      assert.equal(names.has("fallback"), false, "expected /fallback to be removed");
-      for (const skill of ["$demo-agent", "$demo-cmd", "$demo-cursor", "$demo-opencode"]) {
-        assert.ok(names.has(skill), `expected ${skill} in availableCommands`);
-      }
-      // Ensure skills from other unrelated T3 projects are not leaked into this workspace
-      for (const cmd of commandsUpdate) {
-        if (!cmd.name.startsWith("$") || !cmd.description) continue;
+        assert.ok(commandsUpdate, "expected available_commands_update");
+        const names = new Set(commandsUpdate.map((c) => c.name));
+        for (const cmd of [
+          "status",
+          "help",
+          "reload",
+          "clear",
+          "skills",
+          "provider",
+          "ag",
+          "usage",
+        ]) {
+          assert.ok(names.has(cmd), `expected /${cmd} in availableCommands`);
+        }
+        assert.equal(names.has("fallback"), false, "expected /fallback to be removed");
+        for (const skill of ["$demo-agent", "$demo-cmd", "$demo-cursor", "$demo-opencode"]) {
+          assert.ok(names.has(skill), `expected ${skill} in availableCommands`);
+        }
+        // Ensure skills from other unrelated T3 projects are not leaked into this workspace
+        for (const cmd of commandsUpdate) {
+          if (!cmd.name.startsWith("$") || !cmd.description) continue;
+          assert.ok(
+            !cmd.description.includes("Kalae-Cat") && !cmd.description.includes("intern-cyberpay"),
+            `unexpected cross-project skill leaked: ${cmd.name} (${cmd.description})`
+          );
+        }
+        assert.match(statusText, /Provider:/);
+        assert.match(statusText, /Effort:\s+Medium/);
+        assert.match(statusText, /4 project/);
+        assert.match(statusText, /Account Source:/);
+        assert.doesNotMatch(statusText, /Fallback:/);
         assert.ok(
-          !cmd.description.includes("Kalae-Cat") && !cmd.description.includes("intern-cyberpay"),
-          `unexpected cross-project skill leaked: ${cmd.name} (${cmd.description})`
+          versionText.includes(`jcode-t3code-acp v${expectedVersion}`),
+          `expected wrapper version in /version output, got: ${versionText}`
         );
+        assert.match(versionText, /jcode v\d+\.\d+\.\d+/);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       }
-      assert.match(statusText, /Provider:/);
-      assert.match(statusText, /Effort:\s+Medium/);
-      assert.match(statusText, /4 project/);
-      assert.match(statusText, /Account Source:/);
-      assert.doesNotMatch(statusText, /Fallback:/);
-      assert.ok(
-        versionText.includes(`jcode-t3code-acp v${expectedVersion}`),
-        `expected wrapper version in /version output, got: ${versionText}`
-      );
-      assert.match(versionText, /jcode v\d+\.\d+\.\d+/);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  );
 
   it("agy-shim subcommand resolves T3 profile and strips agy-shim argv", () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-shim-test-"));
@@ -386,14 +421,35 @@ describe("jcode-t3code-acp CLI", () => {
       }).trim();
       assert.equal(resolved, path.join(t3Home, "userdata", "providers", "antigravity", hash));
 
-      const acpHelpRes = spawnSync(process.execPath, [cliPath, "agy-shim", "acp", "--help"], {
-        encoding: "utf8",
-        env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
-      });
-      assert.equal(acpHelpRes.status, 0);
-      const acpHelpOut = `${acpHelpRes.stdout || ""}\n${acpHelpRes.stderr || ""}`;
-      assert.match(acpHelpOut, /Usage:/);
-      assert.doesNotMatch(acpHelpOut, /unexpected argument "agy-shim"/);
+      if (hasAgy) {
+        const acpHelpRes = spawnSync(process.execPath, [cliPath, "agy-shim", "acp", "--help"], {
+          encoding: "utf8",
+          env: { ...process.env, JCODE_HOME: jcodeHome, T3_HOME: t3Home },
+        });
+        assert.equal(acpHelpRes.status, 0);
+        const acpHelpOut = `${acpHelpRes.stdout || ""}\n${acpHelpRes.stderr || ""}`;
+        assert.match(acpHelpOut, /Usage:/);
+        assert.doesNotMatch(acpHelpOut, /unexpected argument "agy-shim"/);
+      } else {
+        const mockAgy = path.join(tmpRoot, "acp");
+        fs.writeFileSync(
+          mockAgy,
+          `console.log("Usage: agy acp " + JSON.stringify(process.argv.slice(2)));\n`,
+          "utf8"
+        );
+        const acpHelpRes = spawnSync(process.execPath, [cliPath, "agy-shim", "acp", "--help"], {
+          cwd: tmpRoot,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            AGY_BIN: process.execPath,
+            JCODE_HOME: jcodeHome,
+            T3_HOME: t3Home,
+          },
+        });
+        assert.equal(acpHelpRes.status, 0);
+        assert.doesNotMatch(acpHelpRes.stdout || "", /agy-shim/);
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -1080,152 +1136,155 @@ rl.on("close", () => process.exit(0));
     }
   });
 
-  it("acp wrapper advertises http/sse mcpCapabilities and preserves captured headers/servers across prompts", async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-mcp-"));
-    try {
-      const jcodeHome = path.join(tmpRoot, "jcode");
-      const workDir = path.join(tmpRoot, "workspace");
-      fs.mkdirSync(jcodeHome, { recursive: true });
-      fs.mkdirSync(workDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(jcodeHome, "mcp.json"),
-        JSON.stringify({ servers: { "preconfigured-srv": { command: "node", args: ["-v"] } } }),
-        "utf8"
-      );
+  (hasJcode ? it : it.skip)(
+    "acp wrapper advertises http/sse mcpCapabilities and preserves captured headers/servers across prompts",
+    async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-acp-mcp-"));
+      try {
+        const jcodeHome = path.join(tmpRoot, "jcode");
+        const workDir = path.join(tmpRoot, "workspace");
+        fs.mkdirSync(jcodeHome, { recursive: true });
+        fs.mkdirSync(workDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(jcodeHome, "mcp.json"),
+          JSON.stringify({ servers: { "preconfigured-srv": { command: "node", args: ["-v"] } } }),
+          "utf8"
+        );
 
-      const child = spawn(process.execPath, [cliPath], {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, JCODE_HOME: jcodeHome, JCODE_SHARED_DAEMON: "1" },
-      });
-
-      let initResp: Record<string, unknown> | undefined;
-      let statusDone = false;
-      await new Promise<void>((resolve, reject) => {
-        const t = setTimeout(() => {
-          child.kill();
-          reject(new Error("acp wrapper MCP test timed out"));
-        }, 20000);
-        let buf = "";
-        child.stdout.on("data", (d: Buffer) => {
-          buf += d.toString();
-          const lines = buf.split(/\r?\n/);
-          buf = lines.pop() || "";
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const msg = JSON.parse(line) as Record<string, unknown>;
-            if (msg.id === 1) {
-              initResp = msg;
-              child.stdin.write(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 2,
-                  method: "session/new",
-                  params: {
-                    cwd: workDir,
-                    mcpServers: [
-                      {
-                        type: "http",
-                        name: "t3-code",
-                        url: "http://127.0.0.1:45678/mcp",
-                        headers: [
-                          { name: "Authorization", value: "Bearer wrap-tok" },
-                          { name: "t3-tool-exposure", value: "deferred" },
-                          { name: "x-wrap-hdr", value: "keep-me" },
-                        ],
-                      },
-                      {
-                        type: "http",
-                        name: "extra-http",
-                        url: "http://127.0.0.1:45679/mcp",
-                        headers: [{ name: "x-ex", value: "1" }],
-                      },
-                      {
-                        name: "preconfigured-srv",
-                        command: "node",
-                        args: ["-v"],
-                        env: [],
-                      },
-                    ],
-                  },
-                }) + "\n"
-              );
-            } else if (msg.id === 2) {
-              const sid = (msg.result as { sessionId?: string })?.sessionId;
-              assert.ok(sid, "expected sessionId from session/new");
-              child.stdin.write(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 3,
-                  method: "session/prompt",
-                  params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
-                }) + "\n"
-              );
-            } else if (msg.id === 3) {
-              statusDone = true;
-              clearTimeout(t);
-              child.stdin.end();
-              child.kill();
-              resolve();
-            }
-          }
+        const child = spawn(process.execPath, [cliPath], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, JCODE_HOME: jcodeHome, JCODE_SHARED_DAEMON: "1" },
         });
 
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: { protocolVersion: 1, clientCapabilities: {} },
-          }) + "\n"
+        let initResp: Record<string, unknown> | undefined;
+        let statusDone = false;
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(() => {
+            child.kill();
+            reject(new Error("acp wrapper MCP test timed out"));
+          }, 20000);
+          let buf = "";
+          child.stdout.on("data", (d: Buffer) => {
+            buf += d.toString();
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line) as Record<string, unknown>;
+              if (msg.id === 1) {
+                initResp = msg;
+                child.stdin.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "session/new",
+                    params: {
+                      cwd: workDir,
+                      mcpServers: [
+                        {
+                          type: "http",
+                          name: "t3-code",
+                          url: "http://127.0.0.1:45678/mcp",
+                          headers: [
+                            { name: "Authorization", value: "Bearer wrap-tok" },
+                            { name: "t3-tool-exposure", value: "deferred" },
+                            { name: "x-wrap-hdr", value: "keep-me" },
+                          ],
+                        },
+                        {
+                          type: "http",
+                          name: "extra-http",
+                          url: "http://127.0.0.1:45679/mcp",
+                          headers: [{ name: "x-ex", value: "1" }],
+                        },
+                        {
+                          name: "preconfigured-srv",
+                          command: "node",
+                          args: ["-v"],
+                          env: [],
+                        },
+                      ],
+                    },
+                  }) + "\n"
+                );
+              } else if (msg.id === 2) {
+                const sid = (msg.result as { sessionId?: string })?.sessionId;
+                assert.ok(sid, "expected sessionId from session/new");
+                child.stdin.write(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 3,
+                    method: "session/prompt",
+                    params: { sessionId: sid, prompt: [{ type: "text", text: "/status" }] },
+                  }) + "\n"
+                );
+              } else if (msg.id === 3) {
+                statusDone = true;
+                clearTimeout(t);
+                child.stdin.end();
+                child.kill();
+                resolve();
+              }
+            }
+          });
+
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: { protocolVersion: 1, clientCapabilities: {} },
+            }) + "\n"
+          );
+        });
+
+        assert.ok(statusDone);
+        const agentInfo = (initResp?.result as { agentInfo?: { name?: string; version?: string } })
+          ?.agentInfo;
+        assert.equal(agentInfo?.name, "jcode");
+        assert.ok(
+          agentInfo?.version?.startsWith(`${expectedVersion}+jcode.`),
+          `expected combined agentInfo.version starting with ${expectedVersion}+jcode., got: ${agentInfo?.version}`
         );
-      });
+        assert.match(
+          agentInfo?.version || "",
+          new RegExp(`^${expectedVersion.replace(/\./g, "\\.")}\\+jcode\\.\\d+\\.\\d+\\.\\d+`)
+        );
+        const mcpCaps = (
+          initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } }
+        )?.agentCapabilities?.mcpCapabilities;
+        assert.equal(mcpCaps?.http, true);
+        assert.equal(mcpCaps?.sse, true);
 
-      assert.ok(statusDone);
-      const agentInfo = (initResp?.result as { agentInfo?: { name?: string; version?: string } })
-        ?.agentInfo;
-      assert.equal(agentInfo?.name, "jcode");
-      assert.ok(
-        agentInfo?.version?.startsWith(`${expectedVersion}+jcode.`),
-        `expected combined agentInfo.version starting with ${expectedVersion}+jcode., got: ${agentInfo?.version}`
-      );
-      assert.match(
-        agentInfo?.version || "",
-        new RegExp(`^${expectedVersion.replace(/\./g, "\\.")}\\+jcode\\.\\d+\\.\\d+\\.\\d+`)
-      );
-      const mcpCaps = (
-        initResp?.result as { agentCapabilities?: { mcpCapabilities?: Record<string, boolean> } }
-      )?.agentCapabilities?.mcpCapabilities;
-      assert.equal(mcpCaps?.http, true);
-      assert.equal(mcpCaps?.sse, true);
-
-      const bridgeState = JSON.parse(
-        fs.readFileSync(path.join(jcodeHome, "t3-mcp-bridge.json"), "utf8")
-      ) as {
-        endpoint?: string;
-        authorization?: string;
-        toolExposure?: string;
-        cwd?: string;
-        headers?: Record<string, string>;
-        sessionMcpServers?: Array<{ name: string }>;
-        jcodeExtraMcpServers?: Array<{ name: string }>;
-      };
-      assert.equal(bridgeState.endpoint, "http://127.0.0.1:45678/mcp");
-      assert.equal(bridgeState.authorization, "Bearer wrap-tok");
-      assert.equal(bridgeState.toolExposure, "deferred");
-      assert.equal(bridgeState.cwd, workDir);
-      assert.equal(bridgeState.headers?.["x-wrap-hdr"], "keep-me");
-      assert.deepEqual(
-        (bridgeState.sessionMcpServers || []).map((s) => s.name),
-        ["extra-http", "preconfigured-srv"]
-      );
-      assert.deepEqual(
-        (bridgeState.jcodeExtraMcpServers || []).map((s) => s.name),
-        ["extra-http"]
-      );
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        const bridgeState = JSON.parse(
+          fs.readFileSync(path.join(jcodeHome, "t3-mcp-bridge.json"), "utf8")
+        ) as {
+          endpoint?: string;
+          authorization?: string;
+          toolExposure?: string;
+          cwd?: string;
+          headers?: Record<string, string>;
+          sessionMcpServers?: Array<{ name: string }>;
+          jcodeExtraMcpServers?: Array<{ name: string }>;
+        };
+        assert.equal(bridgeState.endpoint, "http://127.0.0.1:45678/mcp");
+        assert.equal(bridgeState.authorization, "Bearer wrap-tok");
+        assert.equal(bridgeState.toolExposure, "deferred");
+        assert.equal(bridgeState.cwd, workDir);
+        assert.equal(bridgeState.headers?.["x-wrap-hdr"], "keep-me");
+        assert.deepEqual(
+          (bridgeState.sessionMcpServers || []).map((s) => s.name),
+          ["extra-http", "preconfigured-srv"]
+        );
+        assert.deepEqual(
+          (bridgeState.jcodeExtraMcpServers || []).map((s) => s.name),
+          ["extra-http"]
+        );
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
     }
-  });
+  );
 
   it("update subcommand resolves remote SHA, detects lockfile status in --check, and clears only jcode-t3code-acp Bun cache", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-update-test-"));
@@ -1242,7 +1301,7 @@ rl.on("close", () => process.exit(0));
 
     const runCheckAsync = (envOverrides: NodeJS.ProcessEnv) =>
       new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-        const child = spawn(process.execPath, [cliPath, "update", "--check", "--bun"], {
+        const child = spawn(process.execPath, [cliPath, "update", "--github", "--check", "--bun"], {
           stdio: ["ignore", "pipe", "pipe"],
           env: { ...process.env, ...envOverrides },
         });
@@ -1327,7 +1386,9 @@ rl.on("close", () => process.exit(0));
         force: true,
         noSetup: true,
         manager: null,
+        github: true,
         ref: "dev",
+        tag: "latest",
         help: false,
       });
 
@@ -1339,179 +1400,182 @@ rl.on("close", () => process.exit(0));
     }
   });
 
-  it("acp wrapper maps variant reasoning_effort cleanly, absorbs unsupported effort errors, and remaps non-auth -32000 errors", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-effort-test-"));
-    const child = spawn(process.execPath, [cliPath], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
-    });
+  (hasJcode ? it : it.skip)(
+    "acp wrapper maps variant reasoning_effort cleanly, absorbs unsupported effort errors, and remaps non-auth -32000 errors",
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-effort-test-"));
+      const child = spawn(process.execPath, [cliPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
+      });
 
-    interface JsonRpcResponse {
-      id?: number;
-      method?: string;
-      result?: Record<string, unknown>;
-      error?: { code?: number; message?: string };
-      params?: Record<string, unknown>;
-    }
+      interface JsonRpcResponse {
+        id?: number;
+        method?: string;
+        result?: Record<string, unknown>;
+        error?: { code?: number; message?: string };
+        params?: Record<string, unknown>;
+      }
 
-    interface ConfigOptionItem {
-      id?: string;
-      currentValue?: string;
-    }
+      interface ConfigOptionItem {
+        id?: string;
+        currentValue?: string;
+      }
 
-    const waiters = new Map<number, (msg: JsonRpcResponse) => void>();
-    let nextId = 1;
-    let statusText = "";
-    let captureStatus = false;
-    let outBuf = "";
+      const waiters = new Map<number, (msg: JsonRpcResponse) => void>();
+      let nextId = 1;
+      let statusText = "";
+      let captureStatus = false;
+      let outBuf = "";
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      outBuf += chunk.toString();
-      const lines = outBuf.split(/\r?\n/);
-      outBuf = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const msg = JSON.parse(line) as JsonRpcResponse;
-        if (typeof msg.id === "number" && waiters.has(msg.id)) {
-          const resolve = waiters.get(msg.id);
-          waiters.delete(msg.id);
-          if (resolve) resolve(msg);
-        } else if (msg.method === "session/update") {
-          const upd = (msg.params as { update?: Record<string, unknown> } | undefined)?.update;
-          if (captureStatus && upd?.sessionUpdate === "agent_message_chunk") {
-            const text = (upd.content as { text?: string } | undefined)?.text;
-            if (typeof text === "string") statusText += text;
+      child.stdout.on("data", (chunk: Buffer) => {
+        outBuf += chunk.toString();
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as JsonRpcResponse;
+          if (typeof msg.id === "number" && waiters.has(msg.id)) {
+            const resolve = waiters.get(msg.id);
+            waiters.delete(msg.id);
+            if (resolve) resolve(msg);
+          } else if (msg.method === "session/update") {
+            const upd = (msg.params as { update?: Record<string, unknown> } | undefined)?.update;
+            if (captureStatus && upd?.sessionUpdate === "agent_message_chunk") {
+              const text = (upd.content as { text?: string } | undefined)?.text;
+              if (typeof text === "string") statusText += text;
+            }
           }
         }
-      }
-    });
-
-    const req = (method: string, params: Record<string, unknown>) =>
-      new Promise<JsonRpcResponse>((resolve, reject) => {
-        const id = nextId++;
-        const timer = setTimeout(() => {
-          waiters.delete(id);
-          reject(new Error(`Timed out waiting for ${method} (id=${id})`));
-        }, 15000);
-        waiters.set(id, (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       });
 
-    try {
-      const initResp = await req("initialize", { protocolVersion: 1, clientCapabilities: {} });
-      assert.equal(initResp.error, undefined);
-
-      const newResp = await req("session/new", { cwd: tmpDir, mcpServers: [] });
-      assert.equal(newResp.error, undefined);
-      const sessionId = (newResp.result as { sessionId?: string } | undefined)?.sessionId;
-      assert.ok(sessionId, "expected sessionId from session/new");
-
-      const availableModels =
-        (
-          newResp.result as
-            { models?: { availableModels?: Array<{ modelId: string }> } } | undefined
-        )?.models?.availableModels || [];
-      const modelSet = new Set(availableModels.map((m) => m.modelId));
-
-      if (modelSet.has("gemini-4-hydrogen")) {
-        const setModelResp = await req("session/set_config_option", {
-          sessionId,
-          configId: "model",
-          value: "gemini-4-hydrogen",
+      const req = (method: string, params: Record<string, unknown>) =>
+        new Promise<JsonRpcResponse>((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            waiters.delete(id);
+            reject(new Error(`Timed out waiting for ${method} (id=${id})`));
+          }, 15000);
+          waiters.set(id, (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
         });
-        assert.equal(setModelResp.error, undefined);
 
-        const setLowResp = await req("session/set_config_option", {
-          sessionId,
-          configId: "reasoning_effort",
-          value: "low",
-        });
-        assert.equal(
-          setLowResp.error,
-          undefined,
-          `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`
+      try {
+        const initResp = await req("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        assert.equal(initResp.error, undefined);
+
+        const newResp = await req("session/new", { cwd: tmpDir, mcpServers: [] });
+        assert.equal(newResp.error, undefined);
+        const sessionId = (newResp.result as { sessionId?: string } | undefined)?.sessionId;
+        assert.ok(sessionId, "expected sessionId from session/new");
+
+        const availableModels =
+          (
+            newResp.result as
+              { models?: { availableModels?: Array<{ modelId: string }> } } | undefined
+          )?.models?.availableModels || [];
+        const modelSet = new Set(availableModels.map((m) => m.modelId));
+
+        if (modelSet.has("gemini-4-hydrogen")) {
+          const setModelResp = await req("session/set_config_option", {
+            sessionId,
+            configId: "model",
+            value: "gemini-4-hydrogen",
+          });
+          assert.equal(setModelResp.error, undefined);
+
+          const setLowResp = await req("session/set_config_option", {
+            sessionId,
+            configId: "reasoning_effort",
+            value: "low",
+          });
+          assert.equal(
+            setLowResp.error,
+            undefined,
+            `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`
+          );
+          const lowConfigs =
+            (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+          assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "gemini-4-hydrogen");
+          assert.equal(lowConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "low");
+
+          captureStatus = true;
+          const statusResp = await req("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: "/status" }],
+          });
+          captureStatus = false;
+          assert.equal(statusResp.error, undefined);
+          assert.match(statusText, /Effort:\s+Low \(low\)/);
+
+          const setHighResp = await req("session/set_config_option", {
+            sessionId,
+            configId: "reasoning_effort",
+            value: "high",
+          });
+          assert.equal(setHighResp.error, undefined);
+          const highConfigs =
+            (setHighResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+          assert.equal(highConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "high");
+        }
+
+        const unsupportedCandidate = ["claude-sonnet-4.6", "gemini-pro-orchestrator-neon"].find(
+          (id) => modelSet.has(id)
         );
-        const lowConfigs =
-          (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
-        assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "gemini-4-hydrogen");
-        assert.equal(lowConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "low");
+        if (unsupportedCandidate) {
+          const switchResp = await req("session/set_config_option", {
+            sessionId,
+            configId: "model",
+            value: unsupportedCandidate,
+          });
+          assert.equal(switchResp.error, undefined);
 
-        captureStatus = true;
-        const statusResp = await req("session/prompt", {
-          sessionId,
-          prompt: [{ type: "text", text: "/status" }],
-        });
-        captureStatus = false;
-        assert.equal(statusResp.error, undefined);
-        assert.match(statusText, /Effort:\s+Low \(low\)/);
+          const effortResp = await req("session/set_config_option", {
+            sessionId,
+            configId: "reasoning_effort",
+            value: "low",
+          });
+          assert.equal(
+            effortResp.error,
+            undefined,
+            `expected unsupported reasoning_effort to succeed gracefully, got: ${JSON.stringify(effortResp.error)}`
+          );
+          assert.ok(
+            Array.isArray(effortResp.result?.configOptions),
+            "expected configOptions array on fallback"
+          );
+        }
 
-        const setHighResp = await req("session/set_config_option", {
+        const unknownResp = await req("session/set_config_option", {
           sessionId,
-          configId: "reasoning_effort",
-          value: "high",
+          configId: "nonexistent_option",
+          value: "x",
         });
-        assert.equal(setHighResp.error, undefined);
-        const highConfigs =
-          (setHighResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
-        assert.equal(highConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "high");
-      }
-
-      const unsupportedCandidate = ["claude-sonnet-4.6", "gemini-pro-orchestrator-neon"].find(
-        (id) => modelSet.has(id)
-      );
-      if (unsupportedCandidate) {
-        const switchResp = await req("session/set_config_option", {
-          sessionId,
-          configId: "model",
-          value: unsupportedCandidate,
-        });
-        assert.equal(switchResp.error, undefined);
-
-        const effortResp = await req("session/set_config_option", {
-          sessionId,
-          configId: "reasoning_effort",
-          value: "low",
-        });
-        assert.equal(
-          effortResp.error,
-          undefined,
-          `expected unsupported reasoning_effort to succeed gracefully, got: ${JSON.stringify(effortResp.error)}`
-        );
+        assert.ok(unknownResp.error, "expected error for unknown config option");
+        assert.notEqual(unknownResp.error.code, -32000, "non-auth error must not use -32000");
         assert.ok(
-          Array.isArray(effortResp.result?.configOptions),
-          "expected configOptions array on fallback"
+          unknownResp.error.code === -32602 || unknownResp.error.code === -32603,
+          `expected -32602 or -32603, got ${unknownResp.error.code}`
         );
-      }
-
-      const unknownResp = await req("session/set_config_option", {
-        sessionId,
-        configId: "nonexistent_option",
-        value: "x",
-      });
-      assert.ok(unknownResp.error, "expected error for unknown config option");
-      assert.notEqual(unknownResp.error.code, -32000, "non-auth error must not use -32000");
-      assert.ok(
-        unknownResp.error.code === -32602 || unknownResp.error.code === -32603,
-        `expected -32602 or -32603, got ${unknownResp.error.code}`
-      );
-    } finally {
-      child.stdin.end();
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill();
-          resolve();
-        }, 1500);
-        child.once("close", () => {
-          clearTimeout(timer);
-          resolve();
+      } finally {
+        child.stdin.end();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill();
+            resolve();
+          }, 1500);
+          child.once("close", () => {
+            clearTimeout(timer);
+            resolve();
+          });
         });
-      });
-      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
     }
-  });
+  );
 
   it("model-names resolves 3 layers (local caches, models.dev mock cache, dynamic token casing)", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-mnames-test-"));
