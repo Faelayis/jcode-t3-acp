@@ -843,8 +843,80 @@ let catalog = loadCatalog();
 let lastRequestedExposedId = null;
 let currentExposedModelId = catalog.exposedList[0]?.id || "antigravity/default";
 let currentEffort = "medium";
+let lastRewrittenConfigOptions = [];
+const pendingReasoningEffortReqs = new Map();
 let internalReqSeq = 0;
 const suppressedInternalIds = new Set();
+function extractEffortFromRawModel(rawValue) {
+    if (typeof rawValue !== "string" || !rawValue)
+        return null;
+    let bare = rawValue.trim();
+    const colonIdx = bare.indexOf(":");
+    const slashIdx = bare.indexOf("/");
+    if (colonIdx !== -1 && (slashIdx === -1 || colonIdx < slashIdx)) {
+        bare = bare.slice(colonIdx + 1);
+    }
+    else if (slashIdx !== -1) {
+        bare = bare.slice(slashIdx + 1);
+    }
+    const m = bare.match(EFFORT_SUFFIX_RE);
+    return m ? m[2].toLowerCase() : null;
+}
+function isUnsupportedReasoningEffortError(errObj) {
+    const msg = typeof errObj?.message === "string" ? errObj.message : "";
+    return /reasoning[\s_-]?effort.*not support|does not support reasoning[\s_-]?effort|reasoning[\s_-]?effort.*unsupported/i.test(msg);
+}
+function isLikelyAuthErrorMessage(message) {
+    return /\b(auth|authenticate|authentication|unauthenticated|unauthorized|sign[\s-]?in|log[\s-]?in|oauth|credential|credentials|token|401)\b/i.test(String(message || ""));
+}
+function buildFallbackConfigOptions() {
+    const activeModel = lastRequestedExposedId || currentExposedModelId;
+    if (lastRewrittenConfigOptions.length > 0) {
+        return lastRewrittenConfigOptions.map((opt) => {
+            if (!opt || typeof opt !== "object")
+                return opt;
+            if (opt.id === "model" && activeModel) {
+                const hasOpt = Array.isArray(opt.options) && opt.options.some((o) => o && o.value === activeModel);
+                return {
+                    ...opt,
+                    currentValue: hasOpt ? activeModel : opt.currentValue,
+                };
+            }
+            const isReasoning = opt.id === "reasoning_effort" ||
+                opt.category === "thought_level" ||
+                REASONING_OPTION_IDS.has(opt.id);
+            if (isReasoning && currentEffort) {
+                const hasEff = Array.isArray(opt.options) && opt.options.some((o) => o && o.value === currentEffort);
+                return {
+                    ...opt,
+                    currentValue: hasEff ? currentEffort : opt.currentValue,
+                };
+            }
+            return opt;
+        });
+    }
+    const effortOptions = advertisedJcodeEffortOptions.length > 0
+        ? advertisedJcodeEffortOptions.map((o) => ({ value: o.value, name: o.label }))
+        : [{ value: currentEffort || "medium", name: formatEffortLabel(currentEffort || "medium") }];
+    return [
+        {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: activeModel,
+            options: [{ value: activeModel, name: formatExposedModelName(activeModel) }],
+        },
+        {
+            id: "reasoning_effort",
+            name: "Reasoning Effort",
+            category: "thought_level",
+            type: "select",
+            currentValue: currentEffort || "medium",
+            options: effortOptions,
+        },
+    ];
+}
 const knownCommands = new Set([
     "ag",
     "usage",
@@ -1256,14 +1328,32 @@ function buildModelReasoningMeta(entry) {
 function rewriteConfigOptions(configOptions) {
     if (!Array.isArray(configOptions))
         return configOptions;
-    return configOptions.map((opt) => {
+    const modelOpt = configOptions.find((opt) => opt && opt.id === "model");
+    const rawModelVal = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : "";
+    const mappedModelFromOpts = rawModelVal ? mapRawToExposed(rawModelVal) : "";
+    const activeModelForConfig = mappedModelFromOpts || lastRequestedExposedId || currentExposedModelId;
+    const activeVariantMap = activeModelForConfig ? catalog.variantsByExposedId.get(activeModelForConfig) : null;
+    const usesVariantEffort = Boolean(activeVariantMap && activeVariantMap.size > 0);
+    const extractedEffort = usesVariantEffort ? extractEffortFromRawModel(rawModelVal) : null;
+    const variantEffort = extractedEffort && activeVariantMap?.has(extractedEffort) ? extractedEffort : null;
+    const rewritten = configOptions.map((opt) => {
         if (!opt)
             return opt;
         const isReasoningOption = opt.id === "reasoning_effort" ||
             opt.category === "thought_level" ||
             REASONING_OPTION_IDS.has(opt.id);
         if (isReasoningOption) {
-            if (typeof opt.currentValue === "string" && opt.currentValue) {
+            let effectiveCurrentValue = opt.currentValue;
+            if (variantEffort) {
+                currentEffort = variantEffort;
+                effectiveCurrentValue = variantEffort;
+            }
+            else if (usesVariantEffort) {
+                effectiveCurrentValue = activeVariantMap.has(currentEffort)
+                    ? currentEffort
+                    : PREFERRED_EFFORT_ORDER.find((e) => activeVariantMap.has(e)) || opt.currentValue;
+            }
+            else if (typeof opt.currentValue === "string" && opt.currentValue) {
                 currentEffort = opt.currentValue.toLowerCase();
             }
             if (Array.isArray(opt.options) && opt.options.length > 0) {
@@ -1278,12 +1368,14 @@ function rewriteConfigOptions(configOptions) {
                     .map((o) => ({ value: o.value, label: o.name || formatEffortLabel(o.value) }));
                 return {
                     ...opt,
+                    currentValue: effectiveCurrentValue,
                     name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
                     options: formattedOptions,
                 };
             }
             return {
                 ...opt,
+                currentValue: effectiveCurrentValue,
                 ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
             };
         }
@@ -1318,6 +1410,10 @@ function rewriteConfigOptions(configOptions) {
             options,
         };
     });
+    if (rewritten.length > 0) {
+        lastRewrittenConfigOptions = rewritten;
+    }
+    return rewritten;
 }
 function rewriteModelsBlock(models) {
     if (!models || typeof models !== "object")
@@ -1371,15 +1467,31 @@ function transformInbound(msg) {
         syncT3McpBridgeState();
     }
     if (msg.method === "session/set_config_option" &&
-        msg.params.configId === "reasoning_effort" &&
+        (msg.params.configId === "reasoning_effort" || REASONING_OPTION_IDS.has(msg.params.configId)) &&
         typeof msg.params.value === "string") {
         const eff = msg.params.value.trim().toLowerCase();
         if (eff) {
-            currentEffort = eff;
             const activeExposed = lastRequestedExposedId || currentExposedModelId;
             const vMap = catalog.variantsByExposedId.get(activeExposed);
             if (vMap && vMap.has(eff) && msg.params.sessionId) {
-                sendInternalModelSwitch(msg.params.sessionId, vMap.get(eff));
+                currentEffort = eff;
+                return {
+                    ...msg,
+                    params: {
+                        ...msg.params,
+                        configId: "model",
+                        value: vMap.get(eff),
+                    },
+                };
+            }
+            const prevEffort = currentEffort;
+            currentEffort = eff;
+            if (msg.id !== undefined) {
+                pendingReasoningEffortReqs.set(msg.id, {
+                    sessionId: msg.params.sessionId,
+                    requestedValue: eff,
+                    prevEffort,
+                });
             }
         }
         return msg;
@@ -1480,6 +1592,19 @@ function formatCombinedAgentVersion(jcodeVersion) {
 function transformOutbound(msg) {
     if (!msg || typeof msg !== "object")
         return msg;
+    if (msg.error && typeof msg.error === "object" && msg.error.code === -32000) {
+        const errMsg = typeof msg.error.message === "string" ? msg.error.message : "";
+        if (!isLikelyAuthErrorMessage(errMsg)) {
+            const remappedCode = /unknown config option|invalid (?:param|value|option)/i.test(errMsg) ? -32602 : -32603;
+            return {
+                ...msg,
+                error: {
+                    ...msg.error,
+                    code: remappedCode,
+                },
+            };
+        }
+    }
     if (msg.result && typeof msg.result === "object") {
         if (msg.id !== undefined && typeof msg.result.sessionId === "string" && pendingSessionNewCwdByReqId.has(msg.id)) {
             sessionCwdBySessionId.set(msg.result.sessionId, pendingSessionNewCwdByReqId.get(msg.id));
@@ -2680,6 +2805,22 @@ rlOut.on("line", (line) => {
         if (parsed && parsed.id !== undefined && suppressedInternalIds.has(parsed.id)) {
             suppressedInternalIds.delete(parsed.id);
             return;
+        }
+        if (parsed && parsed.id !== undefined && pendingReasoningEffortReqs.has(parsed.id)) {
+            const pending = pendingReasoningEffortReqs.get(parsed.id);
+            pendingReasoningEffortReqs.delete(parsed.id);
+            if (parsed.error) {
+                if (pending.prevEffort)
+                    currentEffort = pending.prevEffort;
+                if (isUnsupportedReasoningEffortError(parsed.error)) {
+                    process.stdout.write(JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: { configOptions: buildFallbackConfigOptions() },
+                    }) + "\n");
+                    return;
+                }
+            }
         }
         if (parsed && parsed.id !== undefined && inFlightPrompts.has(parsed.id)) {
             const entry = inFlightPrompts.get(parsed.id);

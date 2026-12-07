@@ -1136,4 +1136,167 @@ rl.on("close", () => process.exit(0));
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+
+  it("acp wrapper maps variant reasoning_effort cleanly, absorbs unsupported effort errors, and remaps non-auth -32000 errors", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jcode-t3-effort-test-"));
+    const child = spawn(process.execPath, [cliPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, JCODE_SHARED_DAEMON: "1" },
+    });
+
+    interface JsonRpcResponse {
+      id?: number;
+      method?: string;
+      result?: Record<string, unknown>;
+      error?: { code?: number; message?: string };
+      params?: Record<string, unknown>;
+    }
+
+    interface ConfigOptionItem {
+      id?: string;
+      currentValue?: string;
+    }
+
+    const waiters = new Map<number, (msg: JsonRpcResponse) => void>();
+    let nextId = 1;
+    let statusText = "";
+    let captureStatus = false;
+    let outBuf = "";
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      outBuf += chunk.toString();
+      const lines = outBuf.split(/\r?\n/);
+      outBuf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as JsonRpcResponse;
+        if (typeof msg.id === "number" && waiters.has(msg.id)) {
+          const resolve = waiters.get(msg.id);
+          waiters.delete(msg.id);
+          if (resolve) resolve(msg);
+        } else if (msg.method === "session/update") {
+          const upd = (msg.params as { update?: Record<string, unknown> } | undefined)?.update;
+          if (captureStatus && upd?.sessionUpdate === "agent_message_chunk") {
+            const text = (upd.content as { text?: string } | undefined)?.text;
+            if (typeof text === "string") statusText += text;
+          }
+        }
+      }
+    });
+
+    const req = (method: string, params: Record<string, unknown>) =>
+      new Promise<JsonRpcResponse>((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          waiters.delete(id);
+          reject(new Error(`Timed out waiting for ${method} (id=${id})`));
+        }, 15000);
+        waiters.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      const initResp = await req("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      assert.equal(initResp.error, undefined);
+
+      const newResp = await req("session/new", { cwd: tmpDir, mcpServers: [] });
+      assert.equal(newResp.error, undefined);
+      const sessionId = (newResp.result as { sessionId?: string } | undefined)?.sessionId;
+      assert.ok(sessionId, "expected sessionId from session/new");
+
+      const availableModels =
+        ((newResp.result as { models?: { availableModels?: Array<{ modelId: string }> } } | undefined)?.models
+          ?.availableModels) || [];
+      const modelSet = new Set(availableModels.map((m) => m.modelId));
+
+      if (modelSet.has("antigravity/gemini-4-hydrogen")) {
+        const setModelResp = await req("session/set_config_option", {
+          sessionId,
+          configId: "model",
+          value: "antigravity/gemini-4-hydrogen",
+        });
+        assert.equal(setModelResp.error, undefined);
+
+        const setLowResp = await req("session/set_config_option", {
+          sessionId,
+          configId: "reasoning_effort",
+          value: "low",
+        });
+        assert.equal(setLowResp.error, undefined, `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`);
+        const lowConfigs = (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+        assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "antigravity/gemini-4-hydrogen");
+        assert.equal(lowConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "low");
+
+        captureStatus = true;
+        const statusResp = await req("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: "/status" }],
+        });
+        captureStatus = false;
+        assert.equal(statusResp.error, undefined);
+        assert.match(statusText, /Effort:\s+Low \(low\)/);
+
+        const setHighResp = await req("session/set_config_option", {
+          sessionId,
+          configId: "reasoning_effort",
+          value: "high",
+        });
+        assert.equal(setHighResp.error, undefined);
+        const highConfigs = (setHighResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
+        assert.equal(highConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "high");
+      }
+
+      const unsupportedCandidate = ["copilot/claude-sonnet-4.6", "antigravity/gemini-pro-orchestrator-neon"].find((id) =>
+        modelSet.has(id)
+      );
+      if (unsupportedCandidate) {
+        const switchResp = await req("session/set_config_option", {
+          sessionId,
+          configId: "model",
+          value: unsupportedCandidate,
+        });
+        assert.equal(switchResp.error, undefined);
+
+        const effortResp = await req("session/set_config_option", {
+          sessionId,
+          configId: "reasoning_effort",
+          value: "low",
+        });
+        assert.equal(
+          effortResp.error,
+          undefined,
+          `expected unsupported reasoning_effort to succeed gracefully, got: ${JSON.stringify(effortResp.error)}`
+        );
+        assert.ok(Array.isArray(effortResp.result?.configOptions), "expected configOptions array on fallback");
+      }
+
+      const unknownResp = await req("session/set_config_option", {
+        sessionId,
+        configId: "nonexistent_option",
+        value: "x",
+      });
+      assert.ok(unknownResp.error, "expected error for unknown config option");
+      assert.notEqual(unknownResp.error.code, -32000, "non-auth error must not use -32000");
+      assert.ok(
+        unknownResp.error.code === -32602 || unknownResp.error.code === -32603,
+        `expected -32602 or -32603, got ${unknownResp.error.code}`
+      );
+    } finally {
+      child.stdin.end();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill();
+          resolve();
+        }, 1500);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });
