@@ -8,32 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { findAccountChoiceValue, getT3AcpModelOptionsCachePath, listSelectableAntigravityAccounts, readAccountStateFile, resolveActiveAntigravityAccount, writeAccountStateFile, } from "./lib/accounts.js";
+import { computeCatalogFingerprint, normalizeAccountSource, normalizeProviderIdList, readAcpConfig, updateAcpConfig, } from "./lib/acp-config.js";
 import { findHeaderIgnoreCase, mergeHeadersCaseInsensitive, parseAcpMcpServers, } from "./lib/mcp-state.js";
-import { getPackageVersion } from "./lib/paths.js";
+import { createModelNameResolver, formatModelDisplayName, formatModelWithProviderLabel, getModelsDevCachePath, maybeBackgroundRefreshModelsDev, } from "./lib/model-names.js";
+import { AGY_SHIM_PATH, APPDATA, HOME_DIR, JCODE_BIN, JCODE_DIR, T3_DIR, getPackageVersion, } from "./lib/paths.js";
+import { buildProviderRegistry, filterAndOrderProviders, getProviderShortLabel, loadJcodeProviders, matchesUsageHeading, resolveProviderId, resolveUsageTargetProvider, } from "./lib/providers.js";
 const PACKAGE_VERSION = getPackageVersion();
-const HOME_DIR = os.homedir();
-const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(HOME_DIR, "AppData", "Local");
-const APPDATA = process.env.APPDATA || path.join(HOME_DIR, "AppData", "Roaming");
-const T3_DIR = process.env.T3_HOME || path.join(HOME_DIR, ".t3");
-function resolveDefaultBin(winPath, unixCandidates) {
-    if (process.platform === "win32")
-        return winPath;
-    for (const candidate of unixCandidates) {
-        if (candidate.includes("/") && fs.existsSync(candidate))
-            return candidate;
-    }
-    return unixCandidates[unixCandidates.length - 1];
-}
-const JCODE_BIN = process.env.JCODE_BIN ||
-    resolveDefaultBin(path.join(LOCAL_APPDATA, "jcode", "bin", "jcode.exe"), [
-        path.join(HOME_DIR, ".local", "bin", "jcode"),
-        "/usr/local/bin/jcode",
-        "jcode",
-    ]);
-const JCODE_DIR = process.env.JCODE_HOME || path.join(HOME_DIR, ".jcode");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
 const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
-const AGY_SHIM_PATH = path.join(JCODE_DIR, "bin", process.platform === "win32" ? "agy-shim.exe" : "agy-shim");
 const INSTANCE_ID = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 const ISOLATED_SOCKET_ENABLED = process.env.JCODE_SHARED_DAEMON !== "1" && !process.argv.slice(2).includes("--socket");
 const PRIVATE_SOCKET_PATH = ISOLATED_SOCKET_ENABLED
@@ -42,7 +25,9 @@ const PRIVATE_SOCKET_PATH = ISOLATED_SOCKET_ENABLED
 const T3_MCP_BRIDGE_STATE_PATH = ISOLATED_SOCKET_ENABLED
     ? path.join(os.tmpdir(), `jcode-t3-bridge-${INSTANCE_ID}.json`)
     : path.join(JCODE_DIR, "t3-mcp-bridge.json");
-const FALLBACK_CONFIG_PATH = path.join(JCODE_DIR, "fallback-config.json");
+const AG_INSTANCE_STATE_PATH = ISOLATED_SOCKET_ENABLED
+    ? path.join(os.tmpdir(), `jcode-t3-ag-${INSTANCE_ID}.json`)
+    : AG_ACTIVE_PATH;
 const TOKENS_CONFIG_PATH = path.join(JCODE_DIR, "tokens-config.json");
 const MODEL_CATALOG_CACHE_PATH = path.join(JCODE_DIR, "acp-model-catalog-cache.json");
 const MODEL_CATALOG_CACHE_TTL_MS = Math.max(30_000, Number(process.env.JCODE_CATALOG_CACHE_TTL_MS) || 10 * 60 * 1000);
@@ -53,6 +38,10 @@ const jcodeCliEnv = {
         ? { JCODE_ANTIGRAVITY_CLI: AGY_SHIM_PATH }
         : {}),
 };
+let acpConfig = readAcpConfig(JCODE_DIR, process.env);
+maybeBackgroundRefreshModelsDev(acpConfig, JCODE_DIR, process.env);
+let nameResolver = createModelNameResolver({ jcodeDir: JCODE_DIR, t3Dir: T3_DIR });
+let providerRegistry = buildProviderRegistry();
 function readTokensConfig() {
     try {
         if (!fs.existsSync(TOKENS_CONFIG_PATH))
@@ -194,71 +183,15 @@ function captureMcpStateFromSessionParams(params, isSessionNew = false) {
 }
 // Capture T3 Code MCP bridge credentials immediately on startup if present in env
 syncT3McpBridgeState();
-function resolveDynamicEmailAlias(email) {
-    if (!email)
-        return "none";
-    const lower = email.toLowerCase();
-    const agDir = path.join(T3_DIR, "userdata", "providers", "antigravity");
-    const cachesDir = path.join(T3_DIR, "caches");
-    try {
-        if (fs.existsSync(agDir) && fs.existsSync(cachesDir)) {
-            const displayByHash = new Map();
-            for (const name of fs.readdirSync(cachesDir)) {
-                if (!name.startsWith("antigravity") || !name.endsWith(".json"))
-                    continue;
-                try {
-                    const d = JSON.parse(fs.readFileSync(path.join(cachesDir, name), "utf8"));
-                    if (d.driver !== "antigravity")
-                        continue;
-                    const id = d.instanceId || d.providerInstanceId || name.replace(/\.json$/, "");
-                    const h = crypto.createHash("sha256").update(id).digest("hex");
-                    if (d.displayName)
-                        displayByHash.set(h, d.displayName);
-                }
-                catch { }
-            }
-            for (const entry of fs.readdirSync(agDir, { withFileTypes: true })) {
-                if (!entry.isDirectory())
-                    continue;
-                const tokPath = path.join(agDir, entry.name, "antigravity-acp", "antigravity-oauth-token");
-                if (!fs.existsSync(tokPath))
-                    continue;
-                try {
-                    const raw = JSON.parse(fs.readFileSync(tokPath, "utf8"));
-                    if ((raw.id_token_email || "").toLowerCase() === lower) {
-                        const dn = displayByHash.get(entry.name) || "";
-                        const paren = dn.match(/\(([^)]+)\)/);
-                        if (paren && paren[1].trim()) {
-                            return paren[1].trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-    }
-    catch { }
-    return email.split("@")[0] || "unknown";
-}
 function readActiveAgAccount() {
-    try {
-        if (fs.existsSync(AG_ACTIVE_PATH)) {
-            const active = JSON.parse(fs.readFileSync(AG_ACTIVE_PATH, "utf8"));
-            const email = (active.email || "").trim();
-            const alias = (active.alias || "").trim() || resolveDynamicEmailAlias(email);
-            if (email || active.hash)
-                return { email, alias, hash: active.hash || "" };
-        }
-        if (!fs.existsSync(JCODE_OAUTH_PATH))
-            return { email: "", alias: "none", hash: "" };
-        const parsed = JSON.parse(fs.readFileSync(JCODE_OAUTH_PATH, "utf8"));
-        const email = (parsed.email || "").trim();
-        const alias = resolveDynamicEmailAlias(email);
-        return { email, alias, hash: "" };
-    }
-    catch {
-        return { email: "", alias: "unknown", hash: "" };
-    }
+    return resolveActiveAntigravityAccount({
+        source: acpConfig.accountSource,
+        instanceStatePath: ISOLATED_SOCKET_ENABLED ? AG_INSTANCE_STATE_PATH : undefined,
+        jcodeDir: JCODE_DIR,
+        t3Dir: T3_DIR,
+        homeDir: HOME_DIR,
+        env: process.env,
+    });
 }
 const PROJECT_SKILL_SUBDIRS = [
     [".jcode", "skills"],
@@ -445,7 +378,6 @@ function findSkillFilePath(skillName, sessionCwd = currentSessionCwd) {
 const BUILTIN_SLASH_COMMANDS = new Set([
     "ag",
     "usage",
-    "fallback",
     "tokens",
     "close",
     "swarm",
@@ -497,8 +429,8 @@ const EXTRA_SLASH_COMMANDS = [
     },
     {
         name: "provider",
-        description: "Show active or available J-Code providers (0 tokens)",
-        input: { hint: "[current | list]" },
+        description: "Inspect or configure J-Code providers & account source (0 tokens)",
+        input: { hint: "[list | source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | reset]" },
     },
     {
         name: "swarm",
@@ -542,51 +474,26 @@ const EXTRA_SLASH_COMMANDS = [
 ];
 const AG_COMMAND = {
     name: "ag",
-    description: "List or switch T3 Code Google Antigravity account (<alias|email|number>, sync, --live)",
-    input: { hint: "list | --live | <alias|email|number> | sync" },
+    description: "List or switch Google Antigravity account (<alias|email|number|jcode>, sync, --live)",
+    input: { hint: "list | --live | <alias|email|number|jcode> | sync | source <auto|t3|jcode>" },
 };
 const USAGE_COMMAND = {
     name: "usage",
     description: "Show live usage limits for the active model's provider (or /usage all for every provider)",
-    input: { hint: "[all | antigravity | openai | copilot | gemini]" },
+    input: { hint: "[all | <provider>]" },
 };
-const FALLBACK_COMMAND = {
-    name: "fallback",
-    description: "Configure cross-provider fallback when all Antigravity accounts are exhausted",
-    input: { hint: "status | on | off | <provider/model>" },
-};
-const PROVIDER_PREFIX_MAP = {
-    Antigravity: "antigravity",
-    OpenAI: "openai",
-    Copilot: "copilot",
-    "OpenCode Go": "opencode-go",
-    Anthropic: "claude",
-    Gemini: "gemini",
-    OpenRouter: "openrouter",
-};
-const PROVIDER_ORDER = ["Antigravity", "OpenAI", "Copilot", "OpenCode Go", "Anthropic", "Gemini", "OpenRouter"];
-const PROVIDER_SHORT_LABELS = {
-    Antigravity: "AG",
-    OpenAI: "OAI",
-    Copilot: "Copilot",
-    "OpenCode Go": "OC Go",
-    Anthropic: "Anthropic",
-    Gemini: "Gemini",
-    OpenRouter: "OR",
-};
-function getProviderShortLabel(providerName) {
-    return PROVIDER_SHORT_LABELS[providerName] || providerName;
-}
-const PREFIX_PROVIDER_MAP = Object.fromEntries(Object.entries(PROVIDER_PREFIX_MAP).map(([provider, prefix]) => [prefix, provider]));
-function getProviderPrefix(providerName) {
-    const mapped = PROVIDER_PREFIX_MAP[providerName];
-    if (mapped)
-        return mapped;
-    return String(providerName || "")
-        .toLowerCase()
-        .trim()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "");
+function formatExposedModelName(exposedId) {
+    const str = String(exposedId || "").trim();
+    if (!str)
+        return "";
+    const slashIdx = str.indexOf("/");
+    if (slashIdx === -1)
+        return formatModelDisplayName(str, nameResolver);
+    const prefix = str.slice(0, slashIdx).toLowerCase();
+    const slug = str.slice(slashIdx + 1);
+    const info = providerRegistry.byId.get(prefix);
+    const shortLabel = getProviderShortLabel(prefix, info?.displayName);
+    return formatModelWithProviderLabel(formatModelDisplayName(slug, nameResolver), shortLabel);
 }
 const EXCLUDED_PATTERNS = [/^tab_/, /-image$/];
 const EFFORT_SUFFIX_RE = /^(.*)-(none|off|minimal|xlow|low|medium|high|xhigh|max)$/;
@@ -615,66 +522,24 @@ function compareModelNames(a, b) {
         return ka.segmentCount - kb.segmentCount;
     return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
 }
-function formatModelDisplayName(rawName) {
-    const input = String(rawName || "").trim();
-    if (!input)
-        return "";
-    const tags = [];
-    const base = input.replace(/\[([^\]]+)\]/g, (_, tag) => {
-        const trimmed = String(tag || "").trim();
-        if (trimmed)
-            tags.push(`[${trimmed}]`);
-        return "";
+function getCatalogCacheFingerprint() {
+    return computeCatalogFingerprint({
+        jcodeBin: JCODE_BIN,
+        jcodeDir: JCODE_DIR,
+        t3Dir: T3_DIR,
+        modelsDevCachePath: getModelsDevCachePath(JCODE_DIR),
+        accountSource: acpConfig.accountSource,
     });
-    const rawTokens = base.split(/[-_\s]+/).filter(Boolean);
-    const mergedTokens = [];
-    for (const token of rawTokens) {
-        const prev = mergedTokens[mergedTokens.length - 1];
-        if (prev && /^\d{1,2}$/.test(prev) && /^\d{1,2}$/.test(token)) {
-            mergedTokens[mergedTokens.length - 1] = `${prev}.${token}`;
-        }
-        else {
-            mergedTokens.push(token);
-        }
-    }
-    const formatted = mergedTokens.map((word) => {
-        if (/^\d+(?:\.\d+)*$/.test(word))
-            return word;
-        if (word.length > 1 && word === word.toUpperCase())
-            return word;
-        return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
-    });
-    return [...formatted, ...tags].join(" ");
 }
-function formatExposedModelName(exposedId) {
-    const str = String(exposedId || "").trim();
-    if (!str)
-        return "";
-    const slashIdx = str.indexOf("/");
-    if (slashIdx === -1)
-        return formatModelDisplayName(str);
-    const prefix = str.slice(0, slashIdx);
-    const slug = str.slice(slashIdx + 1);
-    const providerName = PREFIX_PROVIDER_MAP[prefix] || formatModelDisplayName(prefix);
-    return `${formatModelDisplayName(slug)} (${getProviderShortLabel(providerName)})`;
-}
-function getJcodeBinaryMtimeMs() {
-    try {
-        return fs.statSync(JCODE_BIN).mtimeMs || 0;
-    }
-    catch {
-        return 0;
-    }
-}
-function writeCatalogCache(routes, binMtimeMs) {
+function writeCatalogCache(routes, providers, fingerprint) {
     try {
         const tmp = `${MODEL_CATALOG_CACHE_PATH}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, JSON.stringify({ mtimeMs: binMtimeMs, cachedAt: Date.now(), routes }) + "\n", { encoding: "utf8", mode: 0o600 });
+        fs.writeFileSync(tmp, JSON.stringify({ fingerprint, cachedAt: Date.now(), routes, providers }) + "\n", { encoding: "utf8", mode: 0o600 });
         fs.renameSync(tmp, MODEL_CATALOG_CACHE_PATH);
     }
     catch { }
 }
-function refreshCatalogCacheAsync(binMtimeMs) {
+function refreshCatalogCacheAsync(fingerprint) {
     try {
         execFile(JCODE_BIN, ["model", "list", "--json", "--no-update"], { encoding: "utf8", timeout: 15000, maxBuffer: 2 * 1024 * 1024, env: jcodeCliEnv }, (err, stdout) => {
             if (err || !stdout)
@@ -682,8 +547,9 @@ function refreshCatalogCacheAsync(binMtimeMs) {
             try {
                 const parsed = JSON.parse(stdout);
                 const routes = Array.isArray(parsed.routes) ? parsed.routes : [];
+                const providers = loadJcodeProviders(JCODE_BIN, jcodeCliEnv);
                 if (routes.length > 0)
-                    writeCatalogCache(routes, binMtimeMs);
+                    writeCatalogCache(routes, providers, fingerprint);
             }
             catch { }
         });
@@ -691,12 +557,16 @@ function refreshCatalogCacheAsync(binMtimeMs) {
     catch { }
 }
 function loadCatalog(options = {}) {
+    acpConfig = readAcpConfig(JCODE_DIR, process.env);
+    nameResolver = createModelNameResolver({ jcodeDir: JCODE_DIR, t3Dir: T3_DIR });
     const exposedList = []; // { id, name, providerPrefix, jcodeTarget }
     const idToTarget = new Map(); // exposedId -> "prefix:jcodeModel"
     const rawToExposed = new Map(); // "prefix:rawModel" or "rawModel" -> exposedId
     const variantsByExposedId = new Map(); // exposedId -> Map<effort, "prefix:rawModel">
-    const binMtimeMs = getJcodeBinaryMtimeMs();
+    const modelsByProvider = new Map(); // providerPrefix -> { displayName, count }
+    const fingerprint = getCatalogCacheFingerprint();
     let routes = [];
+    let liveProviders = [];
     let cacheHit = false;
     if (!options.bypassCache) {
         try {
@@ -705,11 +575,12 @@ function loadCatalog(options = {}) {
                 if (cached &&
                     Array.isArray(cached.routes) &&
                     cached.routes.length > 0 &&
-                    cached.mtimeMs === binMtimeMs) {
+                    cached.fingerprint === fingerprint) {
                     routes = cached.routes;
+                    liveProviders = Array.isArray(cached.providers) ? cached.providers : [];
                     cacheHit = true;
                     if (Date.now() - (Number(cached.cachedAt) || 0) > MODEL_CATALOG_CACHE_TTL_MS) {
-                        refreshCatalogCacheAsync(binMtimeMs);
+                        refreshCatalogCacheAsync(fingerprint);
                     }
                 }
             }
@@ -717,6 +588,7 @@ function loadCatalog(options = {}) {
         catch { }
     }
     if (!cacheHit) {
+        liveProviders = loadJcodeProviders(JCODE_BIN, jcodeCliEnv);
         try {
             const out = execFileSync(JCODE_BIN, ["model", "list", "--json", "--no-update"], {
                 encoding: "utf8",
@@ -727,38 +599,38 @@ function loadCatalog(options = {}) {
             const parsed = JSON.parse(out);
             routes = Array.isArray(parsed.routes) ? parsed.routes : [];
             if (routes.length > 0)
-                writeCatalogCache(routes, binMtimeMs);
+                writeCatalogCache(routes, liveProviders, fingerprint);
         }
         catch {
             routes = [];
         }
     }
-    // Group available routes by provider in priority order
-    const byProvider = new Map();
-    const providerPrefixes = new Set(Object.values(PROVIDER_PREFIX_MAP));
+    providerRegistry = buildProviderRegistry(liveProviders);
+    // Group available routes by canonical provider ID
+    const byProviderId = new Map();
+    const providerDisplayNames = new Map();
+    const providerPrefixes = new Set(providerRegistry.byId.keys());
     for (const r of routes) {
         if (!r || !r.available || !r.model || !r.provider)
             continue;
-        const prefix = getProviderPrefix(r.provider);
+        const prefix = resolveProviderId(r.provider, providerRegistry);
         if (!prefix)
             continue;
         providerPrefixes.add(prefix);
-        if (!PREFIX_PROVIDER_MAP[prefix])
-            PREFIX_PROVIDER_MAP[prefix] = r.provider;
+        if (!providerDisplayNames.has(prefix))
+            providerDisplayNames.set(prefix, r.provider);
         if (EXCLUDED_PATTERNS.some((re) => re.test(r.model)))
             continue;
-        if (!byProvider.has(r.provider))
-            byProvider.set(r.provider, []);
-        byProvider.get(r.provider).push(r.model);
+        if (!byProviderId.has(prefix))
+            byProviderId.set(prefix, []);
+        byProviderId.get(prefix).push(r.model);
     }
-    const orderedProviders = [
-        ...PROVIDER_ORDER.filter((p) => byProvider.has(p)),
-        ...[...byProvider.keys()].filter((p) => !PROVIDER_ORDER.includes(p)),
-    ];
-    for (const providerName of orderedProviders) {
-        const prefix = getProviderPrefix(providerName);
-        const models = byProvider.get(providerName) || [];
-        if (providerName === "Antigravity") {
+    const orderedProviderIds = filterAndOrderProviders([...byProviderId.keys()], acpConfig);
+    for (const prefix of orderedProviderIds) {
+        const providerDisplayName = providerDisplayNames.get(prefix) || providerRegistry.byId.get(prefix)?.displayName || prefix;
+        const shortLabel = getProviderShortLabel(prefix, providerDisplayName);
+        const models = byProviderId.get(prefix) || [];
+        if (prefix === "antigravity") {
             // Collapse -low/-medium/-high/-xhigh variants into one base model controlled via reasoning_effort
             const groups = new Map(); // base -> { variants: Map<effort, rawModel>, standalone: rawModel|null }
             for (const raw of models) {
@@ -776,6 +648,7 @@ function loadCatalog(options = {}) {
                 }
             }
             const sortedGroups = [...groups.entries()].sort(([a], [b]) => compareModelNames(a, b));
+            modelsByProvider.set(prefix, { displayName: providerDisplayName, count: sortedGroups.length });
             for (const [base, info] of sortedGroups) {
                 let defaultRaw = info.standalone;
                 if (info.variants.size > 0) {
@@ -790,9 +663,10 @@ function loadCatalog(options = {}) {
                 }
                 const exposedId = `${prefix}/${base}`;
                 const target = `${prefix}:${defaultRaw}`;
+                const formatted = formatModelDisplayName(base, nameResolver);
                 exposedList.push({
                     id: exposedId,
-                    name: `${formatModelDisplayName(base)} (${getProviderShortLabel(providerName)})`,
+                    name: formatModelWithProviderLabel(formatted, shortLabel),
                     providerPrefix: prefix,
                     jcodeTarget: target,
                 });
@@ -819,12 +693,14 @@ function loadCatalog(options = {}) {
         }
         else {
             const sortedModels = [...models].sort(compareModelNames);
+            modelsByProvider.set(prefix, { displayName: providerDisplayName, count: sortedModels.length });
             for (const raw of sortedModels) {
                 const exposedId = `${prefix}/${raw}`;
                 const target = `${prefix}:${raw}`;
+                const formatted = formatModelDisplayName(raw, nameResolver);
                 exposedList.push({
                     id: exposedId,
-                    name: `${formatModelDisplayName(raw)} (${getProviderShortLabel(providerName)})`,
+                    name: formatModelWithProviderLabel(formatted, shortLabel),
                     providerPrefix: prefix,
                     jcodeTarget: target,
                 });
@@ -837,7 +713,15 @@ function loadCatalog(options = {}) {
             }
         }
     }
-    return { exposedList, idToTarget, rawToExposed, variantsByExposedId, providerPrefixes };
+    return {
+        exposedList,
+        idToTarget,
+        rawToExposed,
+        variantsByExposedId,
+        providerPrefixes,
+        modelsByProvider,
+        allDiscoveredProviders: [...byProviderId.keys()],
+    };
 }
 let catalog = loadCatalog();
 let lastRequestedExposedId = null;
@@ -869,12 +753,40 @@ function isUnsupportedReasoningEffortError(errObj) {
 function isLikelyAuthErrorMessage(message) {
     return /\b(auth|authenticate|authentication|unauthenticated|unauthorized|sign[\s-]?in|log[\s-]?in|oauth|credential|credentials|token|401)\b/i.test(String(message || ""));
 }
+function buildAntigravityAccountConfigOption(activeModelId) {
+    const modelStr = String(activeModelId || "").toLowerCase();
+    if (!modelStr.startsWith("antigravity/") && !modelStr.startsWith("antigravity:")) {
+        return null;
+    }
+    const accounts = listSelectableAntigravityAccounts(acpConfig.accountSource, {
+        t3Dir: T3_DIR,
+        jcodeDir: JCODE_DIR,
+        homeDir: HOME_DIR,
+    });
+    if (accounts.length === 0)
+        return null;
+    const currentValue = findAccountChoiceValue(sessionAgAccount, accounts);
+    return {
+        id: "account",
+        name: "Account",
+        description: "Select Google Antigravity account for this session",
+        category: "model_config",
+        type: "select",
+        currentValue,
+        options: accounts.map((acc) => ({
+            value: acc.value,
+            name: acc.name,
+            description: acc.description,
+        })),
+    };
+}
 function buildFallbackConfigOptions() {
     const activeModel = lastRequestedExposedId || currentExposedModelId;
+    const accountOpt = buildAntigravityAccountConfigOption(activeModel);
     if (lastRewrittenConfigOptions.length > 0) {
-        return lastRewrittenConfigOptions.map((opt) => {
-            if (!opt || typeof opt !== "object")
-                return opt;
+        const updated = lastRewrittenConfigOptions
+            .filter((opt) => opt && typeof opt === "object" && opt.id !== "account")
+            .map((opt) => {
             if (opt.id === "model" && activeModel) {
                 const hasOpt = Array.isArray(opt.options) && opt.options.some((o) => o && o.value === activeModel);
                 return {
@@ -894,11 +806,14 @@ function buildFallbackConfigOptions() {
             }
             return opt;
         });
+        if (accountOpt)
+            updated.push(accountOpt);
+        return updated;
     }
     const effortOptions = advertisedJcodeEffortOptions.length > 0
         ? advertisedJcodeEffortOptions.map((o) => ({ value: o.value, name: o.label }))
         : [{ value: currentEffort || "medium", name: formatEffortLabel(currentEffort || "medium") }];
-    return [
+    const fallback = [
         {
             id: "model",
             name: "Model",
@@ -916,11 +831,13 @@ function buildFallbackConfigOptions() {
             options: effortOptions,
         },
     ];
+    if (accountOpt)
+        fallback.push(accountOpt);
+    return fallback;
 }
 const knownCommands = new Set([
     "ag",
     "usage",
-    "fallback",
     "tokens",
     "close",
     "status",
@@ -938,206 +855,25 @@ const knownCommands = new Set([
     "version",
 ]);
 let sessionAgAccount = readActiveAgAccount();
-function getDefaultFallbackTargets() {
-    const nonAg = catalog.exposedList.filter((e) => e.providerPrefix !== "antigravity");
-    const seenProviders = [];
-    for (const entry of nonAg) {
-        if (!seenProviders.includes(entry.providerPrefix)) {
-            seenProviders.push(entry.providerPrefix);
-        }
-    }
-    const picked = [];
-    for (const pref of seenProviders) {
-        const pool = nonAg.filter((e) => e.providerPrefix === pref);
-        if (pool.length === 0)
-            continue;
-        const primary = pool.find((e) => !/(?:^|[-_/])(auto-review|review|embed|embedding)(?:$|[-_/])/i.test(e.id));
-        picked.push((primary || pool[0]).id);
-    }
-    return picked;
-}
-function readFallbackConfig() {
-    const defaults = { enabled: true, targets: getDefaultFallbackTargets() };
+if (ISOLATED_SOCKET_ENABLED && hasAgAccountIdentity(sessionAgAccount)) {
     try {
-        if (!fs.existsSync(FALLBACK_CONFIG_PATH))
-            return defaults;
-        const raw = JSON.parse(fs.readFileSync(FALLBACK_CONFIG_PATH, "utf8"));
-        return {
-            enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
-            targets: Array.isArray(raw.targets) && raw.targets.length > 0 ? raw.targets : defaults.targets,
-        };
-    }
-    catch {
-        return defaults;
-    }
-}
-function writeFallbackConfig(cfg) {
-    try {
-        const tmp = `${FALLBACK_CONFIG_PATH}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-        fs.renameSync(tmp, FALLBACK_CONFIG_PATH);
+        writeAccountStateFile(AG_INSTANCE_STATE_PATH, sessionAgAccount);
     }
     catch { }
-}
-function sendInternalModelSwitch(sessionId, targetModel) {
-    if (!sessionId || !targetModel)
-        return;
-    const reqId = `__wrapper_model_${++internalReqSeq}`;
-    suppressedInternalIds.add(reqId);
-    child.stdin.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: reqId,
-        method: "session/set_model",
-        params: { sessionId, modelId: targetModel },
-    }) + "\n");
-}
-function tryCrossProviderFallback(sessionId, triedModels = new Set()) {
-    const cfg = readFallbackConfig();
-    if (!cfg.enabled)
-        return null;
-    for (const candidateId of cfg.targets) {
-        if (!candidateId || triedModels.has(candidateId))
-            continue;
-        const target = resolveTarget(candidateId);
-        if (!target || target.startsWith("antigravity:"))
-            continue;
-        sendInternalModelSwitch(sessionId, target);
-        currentExposedModelId = candidateId;
-        lastRequestedExposedId = candidateId;
-        return { exposedId: candidateId, target };
-    }
-    return null;
 }
 function getCurrentProviderPrefix() {
     const id = lastRequestedExposedId || currentExposedModelId || "";
     if (id.includes("/"))
         return id.slice(0, id.indexOf("/")).toLowerCase();
-    if (id.includes(":"))
-        return id.slice(0, id.indexOf(":")).toLowerCase();
+    if (id.includes(":")) {
+        const pref = id.slice(0, id.indexOf(":")).toLowerCase();
+        if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref))
+            return pref;
+    }
     return "antigravity";
-}
-function getActiveAntigravityModelGroup() {
-    if (getCurrentProviderPrefix() !== "antigravity")
-        return null;
-    const id = (lastRequestedExposedId || currentExposedModelId || "").toLowerCase();
-    const slug = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id.includes(":") ? id.slice(id.indexOf(":") + 1) : id;
-    if (slug && slug !== "default" && !slug.startsWith("gemini"))
-        return "3p";
-    return "gemini";
 }
 const inFlightPrompts = new Map();
 const pendingAgRuntimeRespawnSessions = new Set();
-const agHashByEmailCache = new Map();
-function findAgHashForEmail(email) {
-    if (!email)
-        return null;
-    const lower = email.toLowerCase();
-    if (agHashByEmailCache.has(lower))
-        return agHashByEmailCache.get(lower);
-    const agDir = path.join(T3_DIR, "userdata", "providers", "antigravity");
-    try {
-        if (!fs.existsSync(agDir))
-            return null;
-        for (const entry of fs.readdirSync(agDir, { withFileTypes: true })) {
-            if (!entry.isDirectory())
-                continue;
-            const tokPath = path.join(agDir, entry.name, "antigravity-acp", "antigravity-oauth-token");
-            if (!fs.existsSync(tokPath))
-                continue;
-            try {
-                const raw = JSON.parse(fs.readFileSync(tokPath, "utf8"));
-                const em = (raw.id_token_email || "").toLowerCase();
-                if (em)
-                    agHashByEmailCache.set(em, entry.name);
-            }
-            catch { }
-        }
-    }
-    catch { }
-    return agHashByEmailCache.get(lower) || null;
-}
-function fastCheckCurrentAccountHasQuota(group) {
-    try {
-        const cur = readActiveAgAccount();
-        if (!cur.email)
-            return null;
-        const targetHash = findAgHashForEmail(cur.email);
-        if (!targetHash)
-            return null;
-        const cachesDir = path.join(T3_DIR, "caches");
-        if (!fs.existsSync(cachesDir))
-            return null;
-        for (const name of fs.readdirSync(cachesDir)) {
-            if (!name.startsWith("antigravity") || !name.endsWith(".json"))
-                continue;
-            try {
-                const d = JSON.parse(fs.readFileSync(path.join(cachesDir, name), "utf8"));
-                if (d.driver !== "antigravity")
-                    continue;
-                const id = d.instanceId || d.providerInstanceId || name.replace(/\.json$/, "");
-                const h = crypto.createHash("sha256").update(id).digest("hex");
-                if (h !== targetHash)
-                    continue;
-                const windows = d.usageLimits?.windows;
-                if (!Array.isArray(windows))
-                    return { switched: false, reason: "current_has_quota", current: cur.alias, usedPercent: 50 };
-                const byId = new Map(windows.map((w) => [w.id, w]));
-                const w5 = byId.get(group === "3p" ? "3p-5h" : "gemini-5h");
-                const ww = byId.get(group === "3p" ? "3p-weekly" : "gemini-weekly");
-                if (!w5 && !ww)
-                    return null; // full or unsupported -> fall back to full switch script
-                const vals = [w5?.usedPercent, ww?.usedPercent].filter((v) => typeof v === "number" && Number.isFinite(v));
-                const usedPercent = vals.length ? Math.max(...vals) : 100;
-                if (usedPercent < 99.5) {
-                    return { switched: false, reason: "current_has_quota", current: cur.alias, usedPercent };
-                }
-                return null; // >= 99.5% -> fall back to full switch script
-            }
-            catch { }
-        }
-    }
-    catch { }
-    return null;
-}
-function tryAutoSwitchAntigravity({ group, excludeAliases = [], onlyIfFull = false }) {
-    if (onlyIfFull) {
-        const fast = fastCheckCurrentAccountHasQuota(group);
-        if (fast)
-            return fast;
-    }
-    try {
-        const args = [SWITCH_SCRIPT, "best", `--group=${group}`, "--switch", "--json"];
-        if (onlyIfFull)
-            args.push("--if-full");
-        if (excludeAliases.length > 0)
-            args.push(`--exclude=${excludeAliases.join(",")}`);
-        const out = execFileSync(process.execPath, args, {
-            encoding: "utf8",
-            timeout: 8000,
-            stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (!out)
-            return null;
-        const parsed = JSON.parse(out);
-        if (parsed && parsed.switched) {
-            const updated = readActiveAgAccount();
-            sessionAgAccount =
-                updated.email || updated.hash
-                    ? updated
-                    : { email: parsed.toEmail, alias: parsed.to, hash: "" };
-        }
-        return parsed;
-    }
-    catch {
-        return null;
-    }
-}
-function isAntigravityQuotaError(errObj) {
-    if (!errObj)
-        return false;
-    const msg = typeof errObj === "string" ? errObj : JSON.stringify(errObj);
-    return /429|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota (?:reached|exceeded|exhausted)|exhausted your capacity/i.test(msg);
-}
 function isAntigravityBrokenPipeError(errObj) {
     if (!errObj)
         return false;
@@ -1165,15 +901,20 @@ function resolveTarget(requestedValue, effort = currentEffort) {
     }
     if (requestedValue.includes("/")) {
         const idx = requestedValue.indexOf("/");
-        const prefix = requestedValue.slice(0, idx);
+        const prefix = requestedValue.slice(0, idx).toLowerCase();
         const rest = requestedValue.slice(idx + 1);
-        if (catalog.providerPrefixes?.has(prefix) || Object.values(PROVIDER_PREFIX_MAP).includes(prefix)) {
+        if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
             lastRequestedExposedId = requestedValue;
             return `${prefix}:${rest}`;
         }
     }
-    if (requestedValue.includes(":"))
-        return requestedValue;
+    if (requestedValue.includes(":")) {
+        const idx = requestedValue.indexOf(":");
+        const prefix = requestedValue.slice(0, idx).toLowerCase();
+        if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
+            return requestedValue;
+        }
+    }
     return `antigravity:${requestedValue}`;
 }
 function mapRawToExposed(rawValue) {
@@ -1186,9 +927,12 @@ function mapRawToExposed(rawValue) {
         return catalog.rawToExposed.get(rawValue);
     if (rawValue.includes(":")) {
         const idx = rawValue.indexOf(":");
-        const asSlash = `${rawValue.slice(0, idx)}/${rawValue.slice(idx + 1)}`;
-        if (catalog.idToTarget.has(asSlash))
-            return asSlash;
+        const prefix = rawValue.slice(0, idx).toLowerCase();
+        if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
+            const asSlash = `${prefix}/${rawValue.slice(idx + 1)}`;
+            if (catalog.idToTarget.has(asSlash))
+                return asSlash;
+        }
     }
     return lastRequestedExposedId || rawValue;
 }
@@ -1275,6 +1019,18 @@ const t3ModelReasoningMap = loadT3ModelReasoningMap();
 let advertisedJcodeEffortOptions = [];
 function buildModelReasoningMeta(entry) {
     const exposedId = entry.id;
+    if (entry.providerPrefix === "antigravity") {
+        const agAccounts = listSelectableAntigravityAccounts(acpConfig.accountSource, {
+            t3Dir: T3_DIR,
+            jcodeDir: JCODE_DIR,
+            homeDir: HOME_DIR,
+        });
+        // Omit static reasoningEfforts on Antigravity models when Account selector is active
+        // so T3 Code probes each Antigravity model and discovers per-model `account` (category: "model_config")
+        if (agAccounts.length > 0) {
+            return undefined;
+        }
+    }
     const bareSlug = (exposedId.includes("/") ? exposedId.slice(exposedId.indexOf("/") + 1) : exposedId).toLowerCase();
     // 1. Exact effort variants discovered from `jcode model list --json`
     const vMap = catalog.variantsByExposedId.get(exposedId);
@@ -1336,9 +1092,10 @@ function rewriteConfigOptions(configOptions) {
     const usesVariantEffort = Boolean(activeVariantMap && activeVariantMap.size > 0);
     const extractedEffort = usesVariantEffort ? extractEffortFromRawModel(rawModelVal) : null;
     const variantEffort = extractedEffort && activeVariantMap?.has(extractedEffort) ? extractedEffort : null;
-    const rewritten = configOptions.map((opt) => {
-        if (!opt)
-            return opt;
+    const rewritten = [];
+    for (const opt of configOptions) {
+        if (!opt || opt.id === "account")
+            continue;
         const isReasoningOption = opt.id === "reasoning_effort" ||
             opt.category === "thought_level" ||
             REASONING_OPTION_IDS.has(opt.id);
@@ -1356,6 +1113,22 @@ function rewriteConfigOptions(configOptions) {
             else if (typeof opt.currentValue === "string" && opt.currentValue) {
                 currentEffort = opt.currentValue.toLowerCase();
             }
+            if (usesVariantEffort && activeVariantMap) {
+                const variantKeys = [...activeVariantMap.keys()].sort((a, b) => {
+                    const ia = EFFORT_SORT_ORDER.indexOf(a);
+                    const ib = EFFORT_SORT_ORDER.indexOf(b);
+                    if (ia === -1 && ib === -1)
+                        return a.localeCompare(b);
+                    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+                });
+                rewritten.push({
+                    ...opt,
+                    currentValue: effectiveCurrentValue,
+                    name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
+                    options: variantKeys.map((k) => ({ value: k, name: formatEffortLabel(k) })),
+                });
+                continue;
+            }
             if (Array.isArray(opt.options) && opt.options.length > 0) {
                 const formattedOptions = opt.options.map((o) => {
                     if (!o || typeof o !== "object")
@@ -1366,36 +1139,41 @@ function rewriteConfigOptions(configOptions) {
                 advertisedJcodeEffortOptions = formattedOptions
                     .filter((o) => o && typeof o.value === "string" && o.value)
                     .map((o) => ({ value: o.value, label: o.name || formatEffortLabel(o.value) }));
-                return {
+                rewritten.push({
                     ...opt,
                     currentValue: effectiveCurrentValue,
                     name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
                     options: formattedOptions,
-                };
+                });
+                continue;
             }
-            return {
+            rewritten.push({
                 ...opt,
                 currentValue: effectiveCurrentValue,
                 ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
-            };
+            });
+            continue;
         }
         if (opt.id !== "model") {
             if (Array.isArray(opt.options) && opt.options.length > 0) {
-                return {
+                rewritten.push({
                     ...opt,
                     ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
                     options: opt.options.map((o) => o && typeof o === "object"
                         ? { ...o, name: toTitleCaseLabel(o.name || o.value) }
                         : o),
-                };
+                });
+                continue;
             }
-            return opt;
+            rewritten.push(opt);
+            continue;
         }
         const mappedCurrent = mapRawToExposed(opt.currentValue);
         if (mappedCurrent)
             currentExposedModelId = mappedCurrent;
         if (catalog.exposedList.length === 0) {
-            return { ...opt, currentValue: mappedCurrent };
+            rewritten.push({ ...opt, currentValue: mappedCurrent });
+            continue;
         }
         const options = catalog.exposedList.map((entry) => ({
             value: entry.id,
@@ -1404,12 +1182,16 @@ function rewriteConfigOptions(configOptions) {
         if (mappedCurrent && !options.some((o) => o.value === mappedCurrent)) {
             options.unshift({ value: mappedCurrent, name: formatExposedModelName(mappedCurrent) });
         }
-        return {
+        rewritten.push({
             ...opt,
             currentValue: mappedCurrent,
             options,
-        };
-    });
+        });
+    }
+    const accountOpt = buildAntigravityAccountConfigOption(activeModelForConfig);
+    if (accountOpt) {
+        rewritten.push(accountOpt);
+    }
     if (rewritten.length > 0) {
         lastRewrittenConfigOptions = rewritten;
     }
@@ -1556,7 +1338,7 @@ function buildNormalizedAvailableCommands(rawCommands, sessionCwd = currentSessi
         });
     }
     const injected = [];
-    for (const cmd of [AG_COMMAND, USAGE_COMMAND, FALLBACK_COMMAND, ...EXTRA_SLASH_COMMANDS]) {
+    for (const cmd of [AG_COMMAND, USAGE_COMMAND, ...EXTRA_SLASH_COMMANDS]) {
         if (!existingNames.has(cmd.name.toLowerCase()))
             injected.push(cmd);
     }
@@ -1793,6 +1575,12 @@ function emitChatChunk(sessionId, text) {
 function isSameAgAccountState(a, b) {
     if (!a || !b)
         return false;
+    const aMode = a.mode === "jcode" ? "jcode" : "t3";
+    const bMode = b.mode === "jcode" ? "jcode" : "t3";
+    if (aMode !== bMode)
+        return false;
+    if (aMode === "jcode")
+        return true;
     if (a.hash && b.hash)
         return a.hash === b.hash;
     if (a.email && b.email)
@@ -1800,7 +1588,7 @@ function isSameAgAccountState(a, b) {
     return false;
 }
 function hasAgAccountIdentity(acc) {
-    return Boolean(acc && (acc.hash || acc.email));
+    return Boolean(acc && (acc.mode === "jcode" || acc.hash || acc.email));
 }
 function notifyIfAccountSwitchedExternally(msg) {
     if (!msg || msg.method !== "session/prompt" || !msg.params || !msg.params.sessionId)
@@ -1810,10 +1598,161 @@ function notifyIfAccountSwitchedExternally(msg) {
         hasAgAccountIdentity(current) &&
         !isSameAgAccountState(sessionAgAccount, current)) {
         resetAntigravityRuntimeForSwitch(msg.params.sessionId);
-        emitChatChunk(msg.params.sessionId, `> 🔄 **Antigravity account switched:** \`${sessionAgAccount.alias}\` (${sessionAgAccount.email}) → \`${current.alias}\` (${current.email}) · **New Antigravity session**\n\n`);
+        emitChatChunk(msg.params.sessionId, `> 🔄 **Antigravity account switched:** \`${sessionAgAccount.alias}\`${sessionAgAccount.email ? ` (${sessionAgAccount.email})` : ""} → \`${current.alias}\`${current.email ? ` (${current.email})` : ""} · **New Antigravity session**\n\n`);
     }
     if (hasAgAccountIdentity(current))
         sessionAgAccount = current;
+}
+function buildConfigOptionsSnapshot() {
+    const activeModel = catalog.exposedList.length > 0 &&
+        !catalog.exposedList.some((e) => e.id === (lastRequestedExposedId || currentExposedModelId))
+        ? catalog.exposedList[0].id
+        : lastRequestedExposedId || currentExposedModelId;
+    currentExposedModelId = activeModel;
+    const modelOptions = catalog.exposedList.map((entry) => ({
+        value: entry.id,
+        name: entry.name,
+    }));
+    const base = buildFallbackConfigOptions().map((opt) => {
+        if (opt && opt.id === "model" && modelOptions.length > 0) {
+            return {
+                ...opt,
+                currentValue: activeModel,
+                options: modelOptions,
+            };
+        }
+        return opt;
+    });
+    lastRewrittenConfigOptions = base;
+    return base;
+}
+function emitConfigOptionsUpdate(sessionId) {
+    if (typeof sessionId !== "string" || !sessionId)
+        return;
+    const configOptions = buildConfigOptionsSnapshot();
+    process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+            sessionId,
+            update: {
+                sessionUpdate: "config_option_update",
+                configOptions,
+            },
+        },
+    }) + "\n");
+}
+function handleLocalConfigOption(msg) {
+    if (!msg || msg.method !== "session/set_config_option" || !msg.params)
+        return false;
+    if (msg.params.configId !== "account")
+        return false;
+    const sessionId = typeof msg.params.sessionId === "string" ? msg.params.sessionId : "";
+    const rawVal = typeof msg.params.value === "string" ? msg.params.value.trim() : "";
+    const accounts = listSelectableAntigravityAccounts(acpConfig.accountSource, {
+        t3Dir: T3_DIR,
+        jcodeDir: JCODE_DIR,
+        homeDir: HOME_DIR,
+    });
+    const lower = rawVal.toLowerCase();
+    const matched = accounts.find((a) => a.value === rawVal || a.value.toLowerCase() === lower) ||
+        accounts.find((a) => a.alias.toLowerCase() === lower ||
+            (a.hash && a.hash.toLowerCase() === lower) ||
+            (a.email && a.email.toLowerCase() === lower));
+    if (!matched) {
+        process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+                code: -32602,
+                message: `Unknown Antigravity account "${rawVal}". Available: ${accounts.map((a) => a.value).join(", ") || "none"}`,
+            },
+        }) + "\n");
+        return true;
+    }
+    const nextState = {
+        mode: matched.mode,
+        hash: matched.hash,
+        alias: matched.alias,
+        email: matched.email,
+        updatedAt: Date.now(),
+    };
+    const changed = hasAgAccountIdentity(sessionAgAccount) && !isSameAgAccountState(sessionAgAccount, nextState);
+    try {
+        writeAccountStateFile(AG_INSTANCE_STATE_PATH, nextState);
+        // Compatibility fallback for legacy jcode (<1.4) without agy-shim
+        if (!fs.existsSync(AGY_SHIM_PATH) && matched.mode === "t3" && matched.accessToken && matched.refreshToken) {
+            fs.mkdirSync(JCODE_DIR, { recursive: true });
+            const tmp = `${JCODE_OAUTH_PATH}.tmp.${process.pid}`;
+            fs.writeFileSync(tmp, JSON.stringify({
+                access_token: matched.accessToken,
+                refresh_token: matched.refreshToken,
+                expires_at: matched.expiresAt,
+                email: matched.email,
+                project_id: matched.projectId,
+            }, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+            fs.renameSync(tmp, JCODE_OAUTH_PATH);
+            writeAccountStateFile(AG_ACTIVE_PATH, nextState);
+        }
+    }
+    catch { }
+    sessionAgAccount = nextState;
+    if (changed && sessionId) {
+        resetAntigravityRuntimeForSwitch(sessionId);
+    }
+    const configOptions = buildFallbackConfigOptions();
+    lastRewrittenConfigOptions = configOptions;
+    process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { configOptions },
+    }) + "\n");
+    return true;
+}
+function formatProviderSummaryLines() {
+    const cfg = readAcpConfig(JCODE_DIR, process.env);
+    const authStatusById = new Map();
+    try {
+        const raw = execFileSync(JCODE_BIN, ["auth", "status", "--json", "--no-update"], {
+            encoding: "utf8",
+            timeout: 10000,
+            stdio: ["ignore", "pipe", "ignore"],
+            env: jcodeCliEnv,
+        });
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.providers)) {
+            for (const p of parsed.providers) {
+                if (p && typeof p.id === "string") {
+                    authStatusById.set(p.id.toLowerCase(), p);
+                }
+            }
+        }
+    }
+    catch { }
+    const discoveredSet = new Set(catalog.allDiscoveredProviders || []);
+    const activeProviders = new Set(catalog.exposedList.map((e) => e.providerPrefix));
+    const allIds = Array.from(new Set([...discoveredSet, ...cfg.enabledProviders, ...cfg.disabledProviders])).sort();
+    const lines = [
+        `Account Source: ${cfg.accountSource} (auto | t3 | jcode)`,
+        `models.dev:     ${cfg.modelsDevSync ? "ON" : "OFF"}`,
+        `Allowlist:      ${cfg.enabledProviders.length > 0 ? cfg.enabledProviders.join(", ") : "(all authenticated)"}`,
+        `Hidden:         ${cfg.disabledProviders.length > 0 ? cfg.disabledProviders.join(", ") : "(none)"}`,
+        "",
+        "Providers:",
+    ];
+    for (const id of allIds) {
+        const info = providerRegistry.byId.get(id);
+        const meta = catalog.modelsByProvider?.get(id);
+        const auth = authStatusById.get(id);
+        const shown = activeProviders.has(id);
+        const state = shown ? "enabled " : "hidden  ";
+        const count = meta?.count ?? 0;
+        const label = getProviderShortLabel(id, info?.displayName);
+        const authText = auth?.auth_kind ? ` · ${auth.auth_kind}` : "";
+        lines.push(`  ${state} ${id.padEnd(20)} (${label})  ${count} models${authText}`);
+    }
+    lines.push("", "Usage: /provider source <auto|t3|jcode> | enable <id> | disable <id> | only <ids> | reset");
+    return lines.join("\n");
 }
 function handleLocalSlashCommand(msg) {
     if (!msg || msg.method !== "session/prompt" || !msg.params)
@@ -1821,7 +1760,6 @@ function handleLocalSlashCommand(msg) {
     const text = extractPromptText(msg.params.prompt);
     const isAg = text === "/ag" || text.startsWith("/ag ");
     const isUsage = text === "/usage" || text.startsWith("/usage ");
-    const isFallback = text === "/fallback" || text.startsWith("/fallback ");
     const isAuth = text === "/auth" || text.startsWith("/auth ");
     const isDoctor = text === "/doctor" || text.startsWith("/doctor ");
     const isMcp = text === "/mcp" || text.startsWith("/mcp ");
@@ -1836,7 +1774,6 @@ function handleLocalSlashCommand(msg) {
     const isProvider = text === "/provider" || text.startsWith("/provider ");
     if (!isAg &&
         !isUsage &&
-        !isFallback &&
         !isAuth &&
         !isDoctor &&
         !isMcp &&
@@ -1879,22 +1816,23 @@ function handleLocalSlashCommand(msg) {
     let header = "";
     if (isStatus) {
         const activeAg = readActiveAgAccount();
-        const fallbackCfg = readFallbackConfig();
         const tokensCfg = readTokensConfig();
         const projectSkills = discoverSkillsInRoots(getProjectSkillRoots(sessionCwd));
         const totalSkills = discoverSkillsInRoots(getSkillSearchRoots(sessionCwd));
+        const activeProviders = [...new Set(catalog.exposedList.map((e) => e.providerPrefix))];
         output = [
-            `Model:        ${lastRequestedExposedId || currentExposedModelId}`,
-            `Effort:       ${formatEffortLabel(currentEffort)} (${currentEffort})`,
-            `Antigravity:  ${activeAg.alias}${activeAg.email ? ` (${activeAg.email})` : ""}`,
-            `Fallback:     ${fallbackCfg.enabled ? `ON (${fallbackCfg.targets.join(" → ")})` : "OFF"}`,
-            `Token Footer: ${tokensCfg.footer ? "ON" : "OFF"}`,
-            `Workspace:    ${sessionCwd || "(none)"}`,
-            `Skills:       ${projectSkills.length} project · ${totalSkills.length} total discovered`,
+            `Model:          ${lastRequestedExposedId || currentExposedModelId}`,
+            `Effort:         ${formatEffortLabel(currentEffort)} (${currentEffort})`,
+            `Account Source: ${acpConfig.accountSource}`,
+            `Antigravity:    ${activeAg.alias}${activeAg.email ? ` (${activeAg.email})` : ""}`,
+            `Providers:      ${activeProviders.length} active (${activeProviders.join(", ") || "none"})`,
+            `Token Footer:   ${tokensCfg.footer ? "ON" : "OFF"}`,
+            `Workspace:      ${sessionCwd || "(none)"}`,
+            `Skills:         ${projectSkills.length} project · ${totalSkills.length} total discovered`,
         ].join("\n");
     }
     else if (isHelp) {
-        const allSlash = [AG_COMMAND, USAGE_COMMAND, FALLBACK_COMMAND, ...EXTRA_SLASH_COMMANDS];
+        const allSlash = [AG_COMMAND, USAGE_COMMAND, ...EXTRA_SLASH_COMMANDS];
         const lines = [
             "J-Code Slash Commands (/):",
             ...allSlash.map((c) => `  /${c.name.padEnd(10)} ${c.description}`),
@@ -1925,8 +1863,10 @@ function handleLocalSlashCommand(msg) {
     }
     else if (isClear) {
         const t3CachePath = path.join(T3_DIR, "caches", "jcode.json");
+        const t3ModelOptionsPath = getT3AcpModelOptionsCachePath(T3_DIR, "jcode");
+        const modelsDevCachePath = getModelsDevCachePath(JCODE_DIR);
         const clearedFiles = [];
-        for (const target of [MODEL_CATALOG_CACHE_PATH, t3CachePath]) {
+        for (const target of [MODEL_CATALOG_CACHE_PATH, t3CachePath, t3ModelOptionsPath, modelsDevCachePath]) {
             try {
                 if (fs.existsSync(target)) {
                     fs.rmSync(target, { force: true });
@@ -1935,33 +1875,9 @@ function handleLocalSlashCommand(msg) {
             }
             catch { }
         }
+        maybeBackgroundRefreshModelsDev(acpConfig, JCODE_DIR, process.env);
         catalog = loadCatalog({ bypassCache: true });
-        if (typeof sessionId === "string" && sessionId && catalog.exposedList.length > 0) {
-            const modelOptions = catalog.exposedList.map((entry) => ({
-                value: entry.id,
-                name: entry.name,
-            }));
-            process.stdout.write(JSON.stringify({
-                jsonrpc: "2.0",
-                method: "session/update",
-                params: {
-                    sessionId,
-                    update: {
-                        sessionUpdate: "config_option_update",
-                        configOptions: [
-                            {
-                                id: "model",
-                                name: "Model",
-                                category: "model",
-                                type: "select",
-                                currentValue: currentExposedModelId,
-                                options: modelOptions,
-                            },
-                        ],
-                    },
-                },
-            }) + "\n");
-        }
+        emitConfigOptionsUpdate(sessionId);
         const providers = [...new Set(catalog.exposedList.map((e) => e.providerPrefix))];
         output = [
             `Cleared model caches and reloaded catalog (${catalog.exposedList.length} models across ${providers.length} providers: ${providers.join(", ") || "none"}).`,
@@ -2003,18 +1919,89 @@ function handleLocalSlashCommand(msg) {
         }
     }
     else if (isProvider) {
-        const arg = text.slice(9).trim().toLowerCase();
-        const sub = arg === "list" ? "list" : "current";
-        try {
-            output = execFileSync(JCODE_BIN, ["provider", sub, "--no-update"], {
-                encoding: "utf8",
-                timeout: 15000,
-                stdio: ["ignore", "pipe", "pipe"],
-                env: jcodeCliEnv,
-            }).trim();
+        const rawArg = text.slice(9).trim();
+        const parts = rawArg ? rawArg.split(/\s+/) : [];
+        const sub = (parts[0] || "list").toLowerCase();
+        const rest = parts.slice(1).join(" ").trim();
+        if (sub === "current") {
+            try {
+                output = execFileSync(JCODE_BIN, ["provider", "current", "--no-update"], {
+                    encoding: "utf8",
+                    timeout: 15000,
+                    stdio: ["ignore", "pipe", "pipe"],
+                    env: jcodeCliEnv,
+                }).trim();
+            }
+            catch (err) {
+                output = (err.stdout || err.stderr || err.message || "Failed to run jcode provider current").toString().trim();
+            }
         }
-        catch (err) {
-            output = (err.stdout || err.stderr || err.message || `Failed to run jcode provider ${sub}`).toString().trim();
+        else if (sub === "source") {
+            const nextSource = normalizeAccountSource(rest);
+            if (!nextSource) {
+                output = `Current Account Source: ${acpConfig.accountSource}\nUsage: /provider source <auto|t3|jcode>`;
+            }
+            else {
+                const prevAcc = sessionAgAccount;
+                acpConfig = updateAcpConfig({ accountSource: nextSource }, JCODE_DIR);
+                const nextAcc = resolveActiveAntigravityAccount({
+                    source: nextSource,
+                    jcodeDir: JCODE_DIR,
+                    t3Dir: T3_DIR,
+                    homeDir: HOME_DIR,
+                    env: process.env,
+                });
+                sessionAgAccount = nextAcc;
+                try {
+                    writeAccountStateFile(AG_INSTANCE_STATE_PATH, nextAcc);
+                }
+                catch { }
+                if (hasAgAccountIdentity(prevAcc) && hasAgAccountIdentity(nextAcc) && !isSameAgAccountState(prevAcc, nextAcc)) {
+                    resetAntigravityRuntimeForSwitch(sessionId);
+                }
+                catalog = loadCatalog({ bypassCache: true });
+                emitConfigOptionsUpdate(sessionId);
+                output = `Account Source set to: ${nextSource}\nActive Antigravity: ${nextAcc.alias}${nextAcc.email ? ` (${nextAcc.email})` : ""}`;
+            }
+        }
+        else if (sub === "enable" && rest) {
+            const id = resolveProviderId(rest, providerRegistry);
+            const disabled = acpConfig.disabledProviders.filter((p) => p !== id);
+            const enabled = acpConfig.enabledProviders.length > 0
+                ? normalizeProviderIdList([...acpConfig.enabledProviders, id])
+                : acpConfig.enabledProviders;
+            acpConfig = updateAcpConfig({ enabledProviders: enabled, disabledProviders: disabled }, JCODE_DIR);
+            catalog = loadCatalog({ bypassCache: true });
+            emitConfigOptionsUpdate(sessionId);
+            output = `Enabled provider: ${id} (${catalog.exposedList.length} models active)`;
+        }
+        else if (sub === "disable" && rest) {
+            const id = resolveProviderId(rest, providerRegistry);
+            const disabled = normalizeProviderIdList([...acpConfig.disabledProviders, id]);
+            const enabled = acpConfig.enabledProviders.filter((p) => p !== id);
+            acpConfig = updateAcpConfig({ enabledProviders: enabled, disabledProviders: disabled }, JCODE_DIR);
+            catalog = loadCatalog({ bypassCache: true });
+            emitConfigOptionsUpdate(sessionId);
+            output = `Disabled provider: ${id} (${catalog.exposedList.length} models active)`;
+        }
+        else if (sub === "only" && rest) {
+            const ids = normalizeProviderIdList(rest
+                .split(/[,\s]+/)
+                .filter(Boolean)
+                .map((item) => resolveProviderId(item, providerRegistry)));
+            acpConfig = updateAcpConfig({ enabledProviders: ids, disabledProviders: [] }, JCODE_DIR);
+            catalog = loadCatalog({ bypassCache: true });
+            emitConfigOptionsUpdate(sessionId);
+            output = `Showing only providers: ${ids.join(", ") || "(none)"} (${catalog.exposedList.length} models active)`;
+        }
+        else if (sub === "reset") {
+            acpConfig = updateAcpConfig({ accountSource: "auto", enabledProviders: [], disabledProviders: [], providerOrder: [] }, JCODE_DIR);
+            catalog = loadCatalog({ bypassCache: true });
+            emitConfigOptionsUpdate(sessionId);
+            output = `Reset provider configuration to defaults (${catalog.exposedList.length} models active).`;
+        }
+        else {
+            output = formatProviderSummaryLines();
         }
     }
     else if (isTokens) {
@@ -2060,79 +2047,83 @@ function handleLocalSlashCommand(msg) {
             output = `jcode-t3-acp v${PACKAGE_VERSION}\n${output}`;
         }
     }
-    else if (isFallback) {
-        const arg = text.slice(9).trim();
-        const cfg = readFallbackConfig();
-        if (!arg || arg === "status") {
-            output = [
-                `Cross-provider fallback: ${cfg.enabled ? "ON" : "OFF"}`,
-                `Targets: ${cfg.targets.length > 0 ? cfg.targets.join(" → ") : "(none)"}`,
-                "Usage: /fallback on | off | <provider/model>",
-            ].join("\n");
-        }
-        else if (arg === "on" || arg === "enable") {
-            cfg.enabled = true;
-            writeFallbackConfig(cfg);
-            output = `Cross-provider fallback: ON (${cfg.targets.join(" → ")})`;
-        }
-        else if (arg === "off" || arg === "disable") {
-            cfg.enabled = false;
-            writeFallbackConfig(cfg);
-            output = "Cross-provider fallback: OFF";
+    else if (isAg) {
+        const rawArg = text.slice(3).trim() || "list";
+        const parts = rawArg.split(/\s+/);
+        if (parts[0]?.toLowerCase() === "source") {
+            const nextSource = normalizeAccountSource(parts[1]);
+            if (!nextSource) {
+                output = `Current Account Source: ${acpConfig.accountSource}\nUsage: /ag source <auto|t3|jcode>`;
+            }
+            else {
+                const before = sessionAgAccount;
+                acpConfig = updateAcpConfig({ accountSource: nextSource }, JCODE_DIR);
+                const after = resolveActiveAntigravityAccount({
+                    source: nextSource,
+                    jcodeDir: JCODE_DIR,
+                    t3Dir: T3_DIR,
+                    homeDir: HOME_DIR,
+                    env: process.env,
+                });
+                sessionAgAccount = after;
+                try {
+                    writeAccountStateFile(AG_INSTANCE_STATE_PATH, after);
+                }
+                catch { }
+                if (hasAgAccountIdentity(before) && hasAgAccountIdentity(after) && !isSameAgAccountState(before, after)) {
+                    resetAntigravityRuntimeForSwitch(sessionId);
+                }
+                emitConfigOptionsUpdate(sessionId);
+                output = `Account Source set to: ${nextSource} (active: ${after.alias}${after.email ? ` / ${after.email}` : ""})`;
+            }
         }
         else {
-            const nextTargets = [arg, ...cfg.targets.filter((t) => t !== arg)];
-            cfg.enabled = true;
-            cfg.targets = nextTargets;
-            writeFallbackConfig(cfg);
-            output = `Cross-provider fallback: ON (${cfg.targets.join(" → ")})`;
-        }
-    }
-    else if (isAg) {
-        const before = readActiveAgAccount();
-        const arg = text.slice(3).trim() || "list";
-        try {
-            output = execFileSync(process.execPath, [SWITCH_SCRIPT, ...arg.split(/\s+/)], {
-                encoding: "utf8",
-                timeout: 15000,
-                stdio: ["ignore", "pipe", "pipe"],
-            }).trim();
-        }
-        catch (err) {
-            output = (err.stderr || err.stdout || err.message || "Failed to run /ag").toString().trim();
-        }
-        const after = readActiveAgAccount();
-        if (hasAgAccountIdentity(after))
-            sessionAgAccount = after;
-        if (hasAgAccountIdentity(after) && !isSameAgAccountState(before, after)) {
-            resetAntigravityRuntimeForSwitch(sessionId);
-            const fromLabel = hasAgAccountIdentity(before)
-                ? `\`${before.alias}\`${before.email ? ` (${before.email})` : ""} → `
-                : "";
-            header = `🔄 **Switched Antigravity:** ${fromLabel}\`${after.alias}\`${after.email ? ` (${after.email})` : ""} · **New Antigravity session**\n\n`;
+            const before = readActiveAgAccount();
+            const acpEnv = { ...process.env, JCODE_AG_STATE_PATH: AG_INSTANCE_STATE_PATH };
+            try {
+                output = execFileSync(process.execPath, [SWITCH_SCRIPT, ...parts], {
+                    encoding: "utf8",
+                    timeout: 15000,
+                    stdio: ["ignore", "pipe", "pipe"],
+                    env: acpEnv,
+                }).trim();
+            }
+            catch (err) {
+                output = (err.stderr || err.stdout || err.message || "Failed to run /ag").toString().trim();
+            }
+            const globalAfter = readAccountStateFile(AG_ACTIVE_PATH) ||
+                resolveActiveAntigravityAccount({
+                    source: acpConfig.accountSource,
+                    jcodeDir: JCODE_DIR,
+                    t3Dir: T3_DIR,
+                    homeDir: HOME_DIR,
+                    env: process.env,
+                });
+            if (hasAgAccountIdentity(globalAfter)) {
+                sessionAgAccount = globalAfter;
+                try {
+                    if (ISOLATED_SOCKET_ENABLED)
+                        writeAccountStateFile(AG_INSTANCE_STATE_PATH, globalAfter);
+                }
+                catch { }
+            }
+            if (hasAgAccountIdentity(globalAfter) && !isSameAgAccountState(before, globalAfter)) {
+                resetAntigravityRuntimeForSwitch(sessionId);
+                emitConfigOptionsUpdate(sessionId);
+                const fromLabel = hasAgAccountIdentity(before)
+                    ? `\`${before.alias}\`${before.email ? ` (${before.email})` : ""} → `
+                    : "";
+                header = `🔄 **Switched Antigravity:** ${fromLabel}\`${globalAfter.alias}\`${globalAfter.email ? ` (${globalAfter.email})` : ""} · **New Antigravity session**\n\n`;
+            }
         }
     }
     else if (isUsage) {
         const usageArg = text.slice(6).trim().toLowerCase();
         const isAll = usageArg === "all" || usageArg === "--all";
         const useCache = usageArg === "cache" || usageArg === "--cache";
-        const aliasMap = {
-            ag: "antigravity",
-            antigravity: "antigravity",
-            openai: "openai",
-            gpt: "openai",
-            chatgpt: "openai",
-            copilot: "copilot",
-            github: "copilot",
-            gemini: "gemini",
-            claude: "claude",
-            anthropic: "claude",
-            "opencode-go": "opencode-go",
-            openrouter: "openrouter",
-        };
         const targetProvider = isAll
             ? "all"
-            : aliasMap[usageArg] || getCurrentProviderPrefix();
+            : resolveUsageTargetProvider(useCache ? "" : usageArg, getCurrentProviderPrefix(), providerRegistry);
         const parts = [];
         if (targetProvider === "all" || targetProvider === "antigravity") {
             try {
@@ -2187,18 +2178,7 @@ function handleLocalSlashCommand(msg) {
                         parts.push(other.join("\n\n"));
                 }
                 else {
-                    const matcherByProvider = {
-                        openai: (t) => t.includes("openai") || t.includes("chatgpt"),
-                        copilot: (t) => t.includes("copilot"),
-                        gemini: (t) => t.includes("google gemini") || t === "gemini",
-                        claude: (t) => t.includes("claude") || t.includes("anthropic"),
-                        "opencode-go": (t) => t.includes("opencode"),
-                        openrouter: (t) => t.includes("openrouter"),
-                    };
-                    const matchFn = matcherByProvider[targetProvider];
-                    const matched = matchFn
-                        ? providerGroups.filter((g) => matchFn(g.title.toLowerCase()))
-                        : [];
+                    const matched = providerGroups.filter((g) => matchesUsageHeading(g.title, targetProvider, providerRegistry));
                     if (matched.length > 0) {
                         parts.push(matched.map((g) => g.blocks.join("\n\n")).join("\n\n"));
                     }
@@ -2227,6 +2207,7 @@ const extraArgs = process.argv.slice(2);
 const childEnv = {
     ...jcodeCliEnv,
     JCODE_T3_BRIDGE_STATE_PATH: T3_MCP_BRIDGE_STATE_PATH,
+    JCODE_AG_STATE_PATH: AG_INSTANCE_STATE_PATH,
 };
 function resetAntigravityRuntimeForSwitch(sessionId) {
     if (typeof sessionId === "string" && sessionId) {
@@ -2309,6 +2290,12 @@ function cleanupIsolatedResources() {
         }
         catch { }
         try {
+            if (AG_INSTANCE_STATE_PATH !== AG_ACTIVE_PATH && fs.existsSync(AG_INSTANCE_STATE_PATH)) {
+                fs.unlinkSync(AG_INSTANCE_STATE_PATH);
+            }
+        }
+        catch { }
+        try {
             if (PRIVATE_SOCKET_PATH && fs.existsSync(PRIVATE_SOCKET_PATH))
                 fs.unlinkSync(PRIVATE_SOCKET_PATH);
         }
@@ -2335,6 +2322,8 @@ rlIn.on("line", (line) => {
         const parsed = rewritePromptDollarSkills(JSON.parse(line));
         if (handleLocalSlashCommand(parsed))
             return;
+        if (handleLocalConfigOption(parsed))
+            return;
         notifyIfAccountSwitchedExternally(parsed);
         const transformed = transformInbound(parsed);
         if (transformed && transformed.method === "session/cancel" && transformed.params?.sessionId) {
@@ -2344,34 +2333,11 @@ rlIn.on("line", (line) => {
                     inFlightPrompts.delete(reqId);
             }
         }
-        // Pre-flight check: if using Antigravity and current account is 100% full in T3 cache, auto-switch before sending
         if (transformed && transformed.method === "session/prompt" && transformed.params && transformed.id !== undefined) {
-            const group = getActiveAntigravityModelGroup();
-            if (group) {
-                const cur = readActiveAgAccount();
-                if (hasAgAccountIdentity(cur))
-                    sessionAgAccount = cur;
-                const pre = tryAutoSwitchAntigravity({
-                    group,
-                    excludeAliases: cur.alias ? [cur.alias] : [],
-                    onlyIfFull: true,
-                });
-                if (pre && pre.switched) {
-                    resetAntigravityRuntimeForSwitch(transformed.params.sessionId);
-                    emitChatChunk(transformed.params.sessionId, `> 🔄 **Auto-switched Antigravity (quota full):** \`${pre.from}\` (${pre.fromEmail}) → \`${pre.to}\` (${pre.toEmail}, ${100 - pre.usedPercent}% left) · **New Antigravity session**\n\n`);
-                }
-                else if (pre && pre.reason === "all_exhausted") {
-                    const fb = tryCrossProviderFallback(transformed.params.sessionId);
-                    if (fb) {
-                        emitChatChunk(transformed.params.sessionId, `> ⚠️ **All Antigravity accounts exhausted — falling back to** \`${fb.exposedId}\` · **Context preserved**\n\n`);
-                    }
-                }
+            if (pendingAgRuntimeRespawnSessions.has(transformed.params.sessionId)) {
                 inFlightPrompts.set(transformed.id, {
                     msg: transformed,
                     sessionId: transformed.params.sessionId,
-                    group: getActiveAntigravityModelGroup(),
-                    triedAliases: new Set([sessionAgAccount.alias].filter(Boolean)),
-                    triedFallbackModels: new Set(),
                     retriedAfterSwitch: false,
                 });
             }
@@ -2832,28 +2798,6 @@ rlOut.on("line", (line) => {
                 entry.retriedAfterSwitch = true;
                 child.stdin.write(JSON.stringify(entry.msg) + "\n");
                 return;
-            }
-            if (parsed.error && isAntigravityQuotaError(parsed.error) && entry.group) {
-                const failover = tryAutoSwitchAntigravity({
-                    group: entry.group,
-                    excludeAliases: [...entry.triedAliases],
-                    onlyIfFull: false,
-                });
-                if (failover && failover.switched) {
-                    resetAntigravityRuntimeForSwitch(entry.sessionId);
-                    entry.triedAliases.add(failover.to);
-                    emitChatChunk(entry.sessionId, `> 🔄 **Auto-switched Antigravity (429 quota reached):** \`${failover.from}\` (${failover.fromEmail}) → \`${failover.to}\` (${failover.toEmail}, ${100 - failover.usedPercent}% left) · **Retrying in new Antigravity session**\n\n`);
-                    child.stdin.write(JSON.stringify(entry.msg) + "\n");
-                    return;
-                }
-                const fb = tryCrossProviderFallback(entry.sessionId, entry.triedFallbackModels);
-                if (fb) {
-                    entry.triedFallbackModels.add(fb.exposedId);
-                    entry.group = null;
-                    emitChatChunk(entry.sessionId, `> ⚠️ **All Antigravity accounts exhausted — falling back to** \`${fb.exposedId}\` · **Retrying with context preserved**\n\n`);
-                    child.stdin.write(JSON.stringify(entry.msg) + "\n");
-                    return;
-                }
             }
             pendingAgRuntimeRespawnSessions.delete(entry.sessionId);
             inFlightPrompts.delete(parsed.id);

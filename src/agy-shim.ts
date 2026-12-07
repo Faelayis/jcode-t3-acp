@@ -3,6 +3,13 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import {
+  discoverT3AntigravityAccounts,
+  findT3HashByEmail,
+  findT3ProfileDirByHash,
+  readAccountStateFile,
+} from "./lib/accounts.js";
+import { readAcpConfig } from "./lib/acp-config.js";
 import { AGY_BIN, JCODE_DIR, T3_DIR } from "./lib/paths.js";
 import {
   HeaderEntry,
@@ -14,71 +21,63 @@ import {
 
 const AG_ACTIVE_PATH = path.join(JCODE_DIR, "ag-active.json");
 const JCODE_OAUTH_PATH = path.join(JCODE_DIR, "antigravity_oauth.json");
-const T3_AG_DIR = path.join(T3_DIR, "userdata", "providers", "antigravity");
-
-function findHashByEmail(email: string): string | null {
-  if (!email || !fs.existsSync(T3_AG_DIR)) return null;
-  const target = email.trim().toLowerCase();
-  for (const entry of fs.readdirSync(T3_AG_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const tokPath = path.join(T3_AG_DIR, entry.name, "antigravity-acp", "antigravity-oauth-token");
-    if (!fs.existsSync(tokPath)) continue;
-    try {
-      const raw = JSON.parse(fs.readFileSync(tokPath, "utf8")) as { id_token_email?: string };
-      if ((raw.id_token_email || "").toLowerCase() === target) {
-        return entry.name;
-      }
-    } catch {}
-  }
-  return null;
-}
-
-function findFirstAvailableHash(): string | null {
-  if (!fs.existsSync(T3_AG_DIR)) return null;
-  for (const entry of fs.readdirSync(T3_AG_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const tokPath = path.join(T3_AG_DIR, entry.name, "antigravity-acp", "antigravity-oauth-token");
-    if (fs.existsSync(tokPath)) return entry.name;
-  }
-  return null;
-}
 
 function resolveActiveProfileDir(): string | null {
+  const acpConfig = readAcpConfig(JCODE_DIR, process.env);
+
   const envHash = (process.env.JCODE_AG_PROFILE_HASH || "").trim();
   if (envHash) {
-    const dir = path.join(T3_AG_DIR, envHash);
-    if (fs.existsSync(path.join(dir, "antigravity-acp", "antigravity-oauth-token"))) return dir;
+    const dir = findT3ProfileDirByHash(envHash, T3_DIR);
+    if (dir) return dir;
   }
 
-  if (fs.existsSync(AG_ACTIVE_PATH)) {
-    try {
-      const active = JSON.parse(fs.readFileSync(AG_ACTIVE_PATH, "utf8")) as {
-        hash?: string;
-        email?: string;
-      };
-      if (active.hash) {
-        const dir = path.join(T3_AG_DIR, active.hash);
-        if (fs.existsSync(path.join(dir, "antigravity-acp", "antigravity-oauth-token"))) return dir;
+  const instanceStatePath = (process.env.JCODE_AG_STATE_PATH || "").trim();
+  if (instanceStatePath) {
+    const inst = readAccountStateFile(instanceStatePath);
+    if (inst) {
+      if (inst.mode === "jcode") return null;
+      if (inst.hash) {
+        const dir = findT3ProfileDirByHash(inst.hash, T3_DIR);
+        if (dir) return dir;
       }
-      if (active.email) {
-        const byEmail = findHashByEmail(active.email);
-        if (byEmail) return path.join(T3_AG_DIR, byEmail);
+      if (inst.email) {
+        const byEmail = findT3HashByEmail(inst.email, T3_DIR);
+        if (byEmail) return findT3ProfileDirByHash(byEmail, T3_DIR);
       }
-    } catch {}
+    }
+  }
+
+  if (acpConfig.accountSource === "jcode") {
+    return null;
+  }
+
+  const active = readAccountStateFile(AG_ACTIVE_PATH);
+  if (active) {
+    if (active.mode === "jcode" && acpConfig.accountSource !== "t3") {
+      return null;
+    }
+    if (active.hash) {
+      const dir = findT3ProfileDirByHash(active.hash, T3_DIR);
+      if (dir) return dir;
+    }
+    if (active.email) {
+      const byEmail = findT3HashByEmail(active.email, T3_DIR);
+      if (byEmail) return findT3ProfileDirByHash(byEmail, T3_DIR);
+    }
   }
 
   if (fs.existsSync(JCODE_OAUTH_PATH)) {
     try {
       const oauth = JSON.parse(fs.readFileSync(JCODE_OAUTH_PATH, "utf8")) as { email?: string };
       if (oauth.email) {
-        const byEmail = findHashByEmail(oauth.email);
-        if (byEmail) return path.join(T3_AG_DIR, byEmail);
+        const byEmail = findT3HashByEmail(oauth.email, T3_DIR);
+        if (byEmail) return findT3ProfileDirByHash(byEmail, T3_DIR);
       }
     } catch {}
   }
 
-  const first = findFirstAvailableHash();
-  return first ? path.join(T3_AG_DIR, first) : null;
+  const first = discoverT3AntigravityAccounts(T3_DIR)[0];
+  return first ? findT3ProfileDirByHash(first.hash, T3_DIR) : null;
 }
 
 function readProfileMcpNames(profileDir: string | null): Set<string> {

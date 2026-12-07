@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPackageVersion } from "./lib/paths.js";
-import { runClear, runDoctor, runSetup } from "./lib/setup.js";
+import { runClear, runConfig, runDoctor, runSetup } from "./lib/setup.js";
 import { runUpdate } from "./lib/update.js";
 
 const __dir = path.dirname(fileURLToPath(import.meta.url));
@@ -16,9 +16,11 @@ function printHelp(): void {
 Usage:
   jcode-t3-acp              Run ACP wrapper over stdio (used by T3 Code)
   jcode-t3-acp setup        Configure T3 Code settings.json & ~/.jcode/mcp.json
+                            [--source=auto|t3|jcode] [--no-models-dev]
+  jcode-t3-acp config       Manage account source, provider filters, & models.dev sync
   jcode-t3-acp update       Update global install from GitHub main (bypasses Bun cache) & re-run setup
-  jcode-t3-acp clear        Clear J-Code & T3 Code model caches
-  jcode-t3-acp doctor       Check runtime, binaries, and config paths
+  jcode-t3-acp clear        Clear J-Code & T3 Code model/account caches
+  jcode-t3-acp doctor       Check runtime, binaries, accounts, and config paths
   jcode-t3-acp mcp-bridge   Run T3 Code HTTP->stdio MCP bridge
   jcode-t3-acp switch-ag    Run Antigravity account switcher (pass args through)
   jcode-t3-acp agy-shim     Run T3-isolated agy CLI shim (used via JCODE_ANTIGRAVITY_CLI)
@@ -37,8 +39,13 @@ if (cmd === "--version" || cmd === "-v") {
 }
 
 if (cmd === "setup") {
-  runSetup();
+  await runSetup(args.slice(1));
   process.exit(0);
+}
+
+if (cmd === "config") {
+  const code = await runConfig(args.slice(1));
+  process.exit(code);
 }
 
 if (cmd === "update" || cmd === "upgrade") {
