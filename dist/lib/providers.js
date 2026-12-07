@@ -224,6 +224,62 @@ export function getProviderShortLabel(providerId, fallbackDisplayName) {
     }
     return providerId;
 }
+export const PROVIDER_MENU_LABELS = {
+    antigravity: "Antigravity",
+    openai: "OpenAI",
+    "openai-api": "OpenAI API",
+    copilot: "GitHub Copilot",
+    "opencode-go": "OpenCode Go",
+    opencode: "OpenCode Zen",
+    claude: "Anthropic",
+    "anthropic-api": "Anthropic API",
+    gemini: "Gemini",
+    "gemini-api": "Gemini API",
+    openrouter: "OpenRouter",
+    zai: "Z.AI",
+    kimi: "Kimi Code",
+    deepseek: "DeepSeek",
+    xai: "xAI",
+    "grok-build": "Grok Build",
+    mistral: "Mistral",
+    groq: "Groq",
+    minimax: "MiniMax",
+    "xiaomi-mimo": "Xiaomi MiMo",
+    "meta-muse": "Meta Muse",
+    "muse-subscription": "Muse",
+    "alibaba-coding-plan": "Alibaba Coding Plan",
+    ollama: "Ollama",
+    lmstudio: "LM Studio",
+    jcode: "J-Code",
+    "openai-compatible": "OpenAI-Compatible",
+    azure: "Azure OpenAI",
+    bedrock: "Amazon Bedrock",
+    cursor: "Cursor",
+    fireworks: "Fireworks AI",
+    togetherai: "Together AI",
+    deepinfra: "Deep Infra",
+    perplexity: "Perplexity",
+    cerebras: "Cerebras",
+    chutes: "Chutes",
+    huggingface: "Hugging Face",
+    moonshotai: "Moonshot AI",
+    "nvidia-nim": "NVIDIA NIM",
+    novita: "Novita AI",
+    nebius: "Nebius",
+    venice: "Venice",
+    conifer: "Conifer",
+};
+export function getProviderMenuLabel(providerId, registry, fallbackDisplayName) {
+    const id = providerId.trim().toLowerCase();
+    if (PROVIDER_MENU_LABELS[id])
+        return PROVIDER_MENU_LABELS[id];
+    const regName = registry?.byId.get(id)?.displayName;
+    if (regName && regName.trim())
+        return regName.trim();
+    if (fallbackDisplayName && fallbackDisplayName.trim())
+        return fallbackDisplayName.trim();
+    return providerId;
+}
 export function filterAndOrderProviders(providerIds, config) {
     const unique = Array.from(new Set(providerIds.map((id) => id.trim().toLowerCase()).filter(Boolean)));
     const enabledSet = new Set(config.enabledProviders.map((id) => id.toLowerCase()));

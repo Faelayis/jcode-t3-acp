@@ -31,7 +31,6 @@ import {
 import {
   createModelNameResolver,
   formatModelDisplayName,
-  formatModelWithProviderLabel,
   getModelsDevCachePath,
   maybeBackgroundRefreshModelsDev,
 } from "./lib/model-names.js";
@@ -47,6 +46,7 @@ import {
 import {
   buildProviderRegistry,
   filterAndOrderProviders,
+  getProviderMenuLabel,
   getProviderShortLabel,
   loadJcodeProviders,
   matchesUsageHeading,
@@ -521,16 +521,35 @@ const USAGE_COMMAND = {
   input: { hint: "[all | <provider>]" },
 };
 
+function extractBareModelSlug(rawModel) {
+  const str = String(rawModel || "").trim();
+  if (!str) return "";
+  const slashIdx = str.lastIndexOf("/");
+  return slashIdx !== -1 ? str.slice(slashIdx + 1) : str;
+}
+
+function normalizeMergeKey(bareSlug) {
+  const lower = String(bareSlug || "").trim().toLowerCase();
+  if (!lower) return "";
+  const colonIdx = lower.indexOf(":");
+  const bracketIdx = lower.indexOf("[");
+  let splitAt = -1;
+  if (colonIdx !== -1 && bracketIdx !== -1) splitAt = Math.min(colonIdx, bracketIdx);
+  else if (colonIdx !== -1) splitAt = colonIdx;
+  else if (bracketIdx !== -1) splitAt = bracketIdx;
+  if (splitAt === -1) return lower.replace(/\./g, "-");
+  return lower.slice(0, splitAt).replace(/\./g, "-") + lower.slice(splitAt);
+}
+
 function formatExposedModelName(exposedId) {
   const str = String(exposedId || "").trim();
   if (!str) return "";
-  const slashIdx = str.indexOf("/");
-  if (slashIdx === -1) return formatModelDisplayName(str, nameResolver);
-  const prefix = str.slice(0, slashIdx).toLowerCase();
-  const slug = str.slice(slashIdx + 1);
-  const info = providerRegistry.byId.get(prefix);
-  const shortLabel = getProviderShortLabel(prefix, info?.displayName);
-  return formatModelWithProviderLabel(formatModelDisplayName(slug, nameResolver), shortLabel);
+  const entry =
+    typeof catalog !== "undefined"
+      ? catalog?.modelById?.get(str) || catalog?.modelById?.get(str.toLowerCase())
+      : null;
+  if (entry?.name) return entry.name;
+  return formatModelDisplayName(extractBareModelSlug(str), nameResolver);
 }
 
 const EXCLUDED_PATTERNS = [/^tab_/, /-image$/];
@@ -605,11 +624,10 @@ function loadCatalog(options = {}) {
   acpConfig = readAcpConfig(JCODE_DIR, process.env);
   nameResolver = createModelNameResolver({ jcodeDir: JCODE_DIR, t3Dir: T3_DIR });
 
-  const exposedList = []; // { id, name, providerPrefix, jcodeTarget }
-  const idToTarget = new Map(); // exposedId -> "prefix:jcodeModel"
-  const rawToExposed = new Map(); // "prefix:rawModel" or "rawModel" -> exposedId
-  const variantsByExposedId = new Map(); // exposedId -> Map<effort, "prefix:rawModel">
   const modelsByProvider = new Map(); // providerPrefix -> { displayName, count }
+  const modelById = new Map(); // exposedId / lower / mergeKey -> UnifiedEntry
+  const routeByProviderAndRaw = new Map(); // "provider:raw" or "provider/raw" -> { exposedId, providerId, route }
+  const rawBareToExposed = new Map(); // bare raw / variant -> exposedId
 
   const fingerprint = getCatalogCacheFingerprint();
   let routes = [];
@@ -671,14 +689,40 @@ function loadCatalog(options = {}) {
   }
 
   const orderedProviderIds = filterAndOrderProviders([...byProviderId.keys()], acpConfig);
+  const unifiedByKey = new Map(); // mergeKey -> { id, name, primaryProvider, providers, entryKey }
+
+  const addRouteToUnifiedCatalog = (prefix, bareSlug, route) => {
+    const baseKey = normalizeMergeKey(bareSlug);
+    let entryKey = baseKey;
+    let isCollision = false;
+    const existing = unifiedByKey.get(baseKey);
+    if (existing && existing.providers.some((p) => p.providerId === prefix && p.defaultRaw !== route.defaultRaw)) {
+      entryKey = `${prefix}:${route.defaultRaw.toLowerCase()}`;
+      isCollision = true;
+    }
+    let entry = unifiedByKey.get(entryKey);
+    if (!entry) {
+      entry = {
+        id: isCollision ? `${prefix}/${route.defaultRaw}` : bareSlug,
+        name: "",
+        primaryProvider: prefix,
+        providers: [],
+        entryKey,
+      };
+      unifiedByKey.set(entryKey, entry);
+    } else if (!isCollision && !entry.id.includes(".") && bareSlug.includes(".")) {
+      entry.id = bareSlug;
+    }
+    entry.providers.push(route);
+  };
 
   for (const prefix of orderedProviderIds) {
-    const providerDisplayName = providerDisplayNames.get(prefix) || providerRegistry.byId.get(prefix)?.displayName || prefix;
-    const shortLabel = getProviderShortLabel(prefix, providerDisplayName);
+    const providerDisplayName =
+      providerDisplayNames.get(prefix) || providerRegistry.byId.get(prefix)?.displayName || prefix;
+    const providerLabel = getProviderMenuLabel(prefix, providerRegistry, providerDisplayName);
     const models = byProviderId.get(prefix) || [];
 
     if (prefix === "antigravity") {
-      // Collapse -low/-medium/-high/-xhigh variants into one base model controlled via reasoning_effort
       const groups = new Map(); // base -> { variants: Map<effort, rawModel>, standalone: rawModel|null }
       for (const raw of models) {
         const m = raw.match(EFFORT_SUFFIX_RE);
@@ -706,63 +750,91 @@ function loadCatalog(options = {}) {
           if (!defaultRaw) defaultRaw = info.variants.values().next().value;
         }
 
-        const exposedId = `${prefix}/${base}`;
-        const target = `${prefix}:${defaultRaw}`;
-        const formatted = formatModelDisplayName(base, nameResolver);
-        exposedList.push({
-          id: exposedId,
-          name: formatModelWithProviderLabel(formatted, shortLabel),
-          providerPrefix: prefix,
-          jcodeTarget: target,
-        });
-        idToTarget.set(exposedId, target);
-        idToTarget.set(base, target);
-
-        if (info.variants.size > 0) {
-          const vMap = new Map();
+        const vMap = info.variants.size > 0 ? new Map() : null;
+        if (vMap) {
           for (const [eff, rawVar] of info.variants.entries()) {
             vMap.set(eff, `${prefix}:${rawVar}`);
           }
-          variantsByExposedId.set(exposedId, vMap);
         }
+        const rawSlugs = [
+          ...(info.standalone ? [info.standalone] : []),
+          ...info.variants.values(),
+        ];
 
-        if (info.standalone) {
-          rawToExposed.set(`${prefix}:${info.standalone}`, exposedId);
-          rawToExposed.set(info.standalone, exposedId);
-          idToTarget.set(info.standalone, `${prefix}:${info.standalone}`);
-        }
-        for (const rawVariant of info.variants.values()) {
-          rawToExposed.set(`${prefix}:${rawVariant}`, exposedId);
-          rawToExposed.set(rawVariant, exposedId);
-          idToTarget.set(rawVariant, `${prefix}:${rawVariant}`);
-        }
+        addRouteToUnifiedCatalog(prefix, base, {
+          providerId: prefix,
+          providerLabel,
+          defaultRaw,
+          jcodeTarget: `${prefix}:${defaultRaw}`,
+          variants: vMap,
+          rawSlugs,
+        });
       }
     } else {
       const sortedModels = [...models].sort(compareModelNames);
       modelsByProvider.set(prefix, { displayName: providerDisplayName, count: sortedModels.length });
       for (const raw of sortedModels) {
-        const exposedId = `${prefix}/${raw}`;
-        const target = `${prefix}:${raw}`;
-        const formatted = formatModelDisplayName(raw, nameResolver);
-        exposedList.push({
-          id: exposedId,
-          name: formatModelWithProviderLabel(formatted, shortLabel),
-          providerPrefix: prefix,
-          jcodeTarget: target,
+        const bare = extractBareModelSlug(raw);
+        addRouteToUnifiedCatalog(prefix, bare, {
+          providerId: prefix,
+          providerLabel,
+          defaultRaw: raw,
+          jcodeTarget: `${prefix}:${raw}`,
+          variants: null,
+          rawSlugs: [raw],
         });
-        idToTarget.set(exposedId, target);
-        rawToExposed.set(`${prefix}:${raw}`, exposedId);
-        if (!rawToExposed.has(raw)) rawToExposed.set(raw, exposedId);
-        if (!idToTarget.has(raw)) idToTarget.set(raw, target);
+      }
+    }
+  }
+
+  const providerOrderRank = new Map(orderedProviderIds.map((p, idx) => [p, idx]));
+  const exposedList = [...unifiedByKey.values()].sort((a, b) => {
+    const ra = providerOrderRank.get(a.primaryProvider) ?? Number.MAX_SAFE_INTEGER;
+    const rb = providerOrderRank.get(b.primaryProvider) ?? Number.MAX_SAFE_INTEGER;
+    if (ra !== rb) return ra - rb;
+    return compareModelNames(a.id, b.id);
+  });
+
+  for (const entry of exposedList) {
+    const displaySlug = entry.id.includes("/") && !entry.entryKey.includes(":") ? extractBareModelSlug(entry.id) : entry.id;
+    entry.name = formatModelDisplayName(displaySlug, nameResolver);
+    modelById.set(entry.id, entry);
+    modelById.set(entry.id.toLowerCase(), entry);
+    if (!modelById.has(entry.entryKey)) modelById.set(entry.entryKey, entry);
+    if (!rawBareToExposed.has(entry.id)) rawBareToExposed.set(entry.id, entry.id);
+    if (!rawBareToExposed.has(entry.id.toLowerCase())) rawBareToExposed.set(entry.id.toLowerCase(), entry.id);
+
+    for (const route of entry.providers) {
+      const hit = { exposedId: entry.id, providerId: route.providerId, route };
+      routeByProviderAndRaw.set(`${route.providerId}:${entry.id}`, hit);
+      routeByProviderAndRaw.set(`${route.providerId}/${entry.id}`, hit);
+      routeByProviderAndRaw.set(`${route.providerId}:${entry.id.toLowerCase()}`, hit);
+      routeByProviderAndRaw.set(`${route.providerId}/${entry.id.toLowerCase()}`, hit);
+
+      for (const rawSlug of route.rawSlugs) {
+        routeByProviderAndRaw.set(`${route.providerId}:${rawSlug}`, hit);
+        routeByProviderAndRaw.set(`${route.providerId}/${rawSlug}`, hit);
+        routeByProviderAndRaw.set(`${route.providerId}:${rawSlug.toLowerCase()}`, hit);
+        routeByProviderAndRaw.set(`${route.providerId}/${rawSlug.toLowerCase()}`, hit);
+
+        if (!rawBareToExposed.has(rawSlug)) rawBareToExposed.set(rawSlug, entry.id);
+        if (!rawBareToExposed.has(rawSlug.toLowerCase())) {
+          rawBareToExposed.set(rawSlug.toLowerCase(), entry.id);
+        }
+        const bare = extractBareModelSlug(rawSlug);
+        if (bare) {
+          if (!rawBareToExposed.has(bare)) rawBareToExposed.set(bare, entry.id);
+          if (!rawBareToExposed.has(bare.toLowerCase())) rawBareToExposed.set(bare.toLowerCase(), entry.id);
+        }
       }
     }
   }
 
   return {
     exposedList,
-    idToTarget,
-    rawToExposed,
-    variantsByExposedId,
+    modelById,
+    routeByProviderAndRaw,
+    rawBareToExposed,
     providerPrefixes,
     modelsByProvider,
     allDiscoveredProviders: [...byProviderId.keys()],
@@ -771,7 +843,9 @@ function loadCatalog(options = {}) {
 
 let catalog = loadCatalog();
 let lastRequestedExposedId = null;
-let currentExposedModelId = catalog.exposedList[0]?.id || "antigravity/default";
+let currentExposedModelId = catalog.exposedList[0]?.id || "default";
+let currentProviderPrefix = catalog.exposedList[0]?.primaryProvider || "antigravity";
+const selectedProviderByModel = new Map(); // exposedId -> providerId
 let currentEffort = "medium";
 let lastRewrittenConfigOptions = [];
 const pendingReasoningEffortReqs = new Map();
@@ -805,9 +879,37 @@ function isLikelyAuthErrorMessage(message) {
   );
 }
 
-function buildAntigravityAccountConfigOption(activeModelId) {
-  const modelStr = String(activeModelId || "").toLowerCase();
-  if (!modelStr.startsWith("antigravity/") && !modelStr.startsWith("antigravity:")) {
+function buildProviderConfigOption(activeModelId, activeProviderId) {
+  const entry =
+    catalog.modelById.get(activeModelId) ||
+    catalog.modelById.get(String(activeModelId || "").toLowerCase());
+  if (!entry || !Array.isArray(entry.providers) || entry.providers.length === 0) {
+    return null;
+  }
+  const matched =
+    entry.providers.find((p) => p.providerId === activeProviderId) || entry.providers[0];
+  return {
+    id: "provider",
+    name: "Provider",
+    description: "Select provider for this model",
+    category: "model_config",
+    type: "select",
+    currentValue: matched.providerId,
+    options: entry.providers.map((p) => ({
+      value: p.providerId,
+      name: p.providerLabel,
+    })),
+  };
+}
+
+function buildAntigravityAccountConfigOption(activeModelId, activeProviderId = getCurrentProviderPrefix()) {
+  const providerLower = String(activeProviderId || "").toLowerCase();
+  const modelLower = String(activeModelId || "").toLowerCase();
+  const isAntigravity =
+    providerLower === "antigravity" ||
+    modelLower.startsWith("antigravity/") ||
+    modelLower.startsWith("antigravity:");
+  if (!isAntigravity) {
     return null;
   }
   const accounts = listSelectableAntigravityAccounts(acpConfig.accountSource, {
@@ -834,10 +936,12 @@ function buildAntigravityAccountConfigOption(activeModelId) {
 
 function buildFallbackConfigOptions() {
   const activeModel = lastRequestedExposedId || currentExposedModelId;
-  const accountOpt = buildAntigravityAccountConfigOption(activeModel);
+  const activeProvider = getCurrentProviderPrefix();
+  const providerOpt = buildProviderConfigOption(activeModel, activeProvider);
+  const accountOpt = buildAntigravityAccountConfigOption(activeModel, activeProvider);
   if (lastRewrittenConfigOptions.length > 0) {
-    const updated = lastRewrittenConfigOptions
-      .filter((opt) => opt && typeof opt === "object" && opt.id !== "account")
+    const modelBase = lastRewrittenConfigOptions
+      .filter((opt) => opt && typeof opt === "object" && opt.id !== "account" && opt.id !== "provider")
       .map((opt) => {
         if (opt.id === "model" && activeModel) {
           const hasOpt = Array.isArray(opt.options) && opt.options.some((o) => o && o.value === activeModel);
@@ -859,8 +963,18 @@ function buildFallbackConfigOptions() {
         }
         return opt;
       });
-    if (accountOpt) updated.push(accountOpt);
-    return updated;
+    const out = [];
+    let insertedProvider = false;
+    for (const opt of modelBase) {
+      out.push(opt);
+      if (opt && opt.id === "model" && providerOpt && !insertedProvider) {
+        out.push(providerOpt);
+        insertedProvider = true;
+      }
+    }
+    if (!insertedProvider && providerOpt) out.push(providerOpt);
+    if (accountOpt) out.push(accountOpt);
+    return out;
   }
   const effortOptions =
     advertisedJcodeEffortOptions.length > 0
@@ -875,6 +989,7 @@ function buildFallbackConfigOptions() {
       currentValue: activeModel,
       options: [{ value: activeModel, name: formatExposedModelName(activeModel) }],
     },
+    ...(providerOpt ? [providerOpt] : []),
     {
       id: "reasoning_effort",
       name: "Reasoning Effort",
@@ -914,13 +1029,7 @@ if (ISOLATED_SOCKET_ENABLED && hasAgAccountIdentity(sessionAgAccount)) {
 }
 
 function getCurrentProviderPrefix() {
-  const id = lastRequestedExposedId || currentExposedModelId || "";
-  if (id.includes("/")) return id.slice(0, id.indexOf("/")).toLowerCase();
-  if (id.includes(":")) {
-    const pref = id.slice(0, id.indexOf(":")).toLowerCase();
-    if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref)) return pref;
-  }
-  return "antigravity";
+  return currentProviderPrefix || "antigravity";
 }
 
 const inFlightPrompts = new Map();
@@ -932,56 +1041,179 @@ function isAntigravityBrokenPipeError(errObj) {
   return /ACP subprocess closed stdout|broken pipe|EPIPE|os error 32|os error 109|os error 232|pipe is being closed|pipe has been ended|stream closed/i.test(msg);
 }
 
-function resolveTarget(requestedValue, effort = currentEffort) {
-  if (typeof requestedValue !== "string" || !requestedValue) return requestedValue;
+function resolveModelAndProvider(requestedValue, explicitProviderId = null, effort = currentEffort) {
+  if (typeof requestedValue !== "string" || !requestedValue) {
+    return { exposedId: requestedValue, providerId: explicitProviderId || currentProviderPrefix, target: requestedValue, route: null };
+  }
+
+  let entry = null;
+  let forcedProvider = explicitProviderId ? explicitProviderId.trim().toLowerCase() : null;
+
   if (requestedValue === "default" && catalog.exposedList.length > 0) {
-    const exposedId = catalog.exposedList[0].id;
-    lastRequestedExposedId = exposedId;
-    const vMap = catalog.variantsByExposedId.get(exposedId);
-    if (vMap && effort && vMap.has(effort)) return vMap.get(effort);
-    return catalog.exposedList[0].jcodeTarget;
+    entry = catalog.exposedList[0];
   }
-  if (catalog.idToTarget.has(requestedValue)) {
-    const exposedId = catalog.rawToExposed.get(requestedValue) || requestedValue;
-    lastRequestedExposedId = exposedId;
-    const vMap = catalog.variantsByExposedId.get(exposedId);
-    if (vMap && effort && vMap.has(effort)) return vMap.get(effort);
-    return catalog.idToTarget.get(requestedValue);
-  }
-  if (requestedValue.includes("/")) {
-    const idx = requestedValue.indexOf("/");
-    const prefix = requestedValue.slice(0, idx).toLowerCase();
-    const rest = requestedValue.slice(idx + 1);
-    if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
-      lastRequestedExposedId = requestedValue;
-      return `${prefix}:${rest}`;
+
+  if (!entry) {
+    const exactPrefHit =
+      catalog.routeByProviderAndRaw.get(requestedValue) ||
+      catalog.routeByProviderAndRaw.get(requestedValue.toLowerCase());
+    if (exactPrefHit) {
+      entry = catalog.modelById.get(exactPrefHit.exposedId) || null;
+      if (!forcedProvider) forcedProvider = exactPrefHit.providerId;
     }
   }
-  if (requestedValue.includes(":")) {
-    const idx = requestedValue.indexOf(":");
-    const prefix = requestedValue.slice(0, idx).toLowerCase();
-    if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
-      return requestedValue;
+
+  if (!entry) {
+    const sepIdx = (() => {
+      const s = requestedValue.indexOf("/");
+      const c = requestedValue.indexOf(":");
+      if (s !== -1 && (c === -1 || s < c)) return s;
+      return c;
+    })();
+    if (sepIdx > 0) {
+      const pref = requestedValue.slice(0, sepIdx).toLowerCase();
+      if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref)) {
+        const rest = requestedValue.slice(sepIdx + 1);
+        if (!forcedProvider) forcedProvider = pref;
+        const hitExposed =
+          catalog.modelById.get(rest)?.id ||
+          catalog.modelById.get(rest.toLowerCase())?.id ||
+          catalog.modelById.get(normalizeMergeKey(rest))?.id ||
+          catalog.rawBareToExposed.get(rest) ||
+          catalog.rawBareToExposed.get(rest.toLowerCase());
+        if (hitExposed) entry = catalog.modelById.get(hitExposed) || null;
+      }
     }
   }
-  return `antigravity:${requestedValue}`;
+
+  if (!entry) {
+    entry =
+      catalog.modelById.get(requestedValue) ||
+      catalog.modelById.get(requestedValue.toLowerCase()) ||
+      catalog.modelById.get(normalizeMergeKey(requestedValue)) ||
+      null;
+    if (!entry) {
+      const hitExposed =
+        catalog.rawBareToExposed.get(requestedValue) ||
+        catalog.rawBareToExposed.get(requestedValue.toLowerCase());
+      if (hitExposed) entry = catalog.modelById.get(hitExposed) || null;
+    }
+  }
+
+  if (entry) {
+    const preferredFromMap = selectedProviderByModel.get(entry.id);
+    const route =
+      (forcedProvider ? entry.providers.find((p) => p.providerId === forcedProvider) : null) ||
+      (preferredFromMap ? entry.providers.find((p) => p.providerId === preferredFromMap) : null) ||
+      entry.providers[0];
+    if (route) {
+      const target = (route.variants && effort && route.variants.get(effort)) || route.jcodeTarget;
+      lastRequestedExposedId = entry.id;
+      currentProviderPrefix = route.providerId;
+      selectedProviderByModel.set(entry.id, route.providerId);
+      return { exposedId: entry.id, providerId: route.providerId, target, route };
+    }
+  }
+
+  // Fallback for custom or unlisted models
+  const colonIdx = requestedValue.indexOf(":");
+  const slashIdx = requestedValue.indexOf("/");
+  if (slashIdx > 0 && (colonIdx === -1 || slashIdx < colonIdx)) {
+    const pref = requestedValue.slice(0, slashIdx).toLowerCase();
+    const rest = requestedValue.slice(slashIdx + 1);
+    if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref)) {
+      lastRequestedExposedId = rest;
+      currentProviderPrefix = pref;
+      return { exposedId: rest, providerId: pref, target: `${pref}:${rest}`, route: null };
+    }
+  }
+  if (colonIdx > 0) {
+    const pref = requestedValue.slice(0, colonIdx).toLowerCase();
+    if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref)) {
+      const rest = requestedValue.slice(colonIdx + 1);
+      lastRequestedExposedId = rest;
+      currentProviderPrefix = pref;
+      return { exposedId: rest, providerId: pref, target: requestedValue, route: null };
+    }
+  }
+  const fallbackPref = forcedProvider || currentProviderPrefix || "antigravity";
+  lastRequestedExposedId = requestedValue;
+  currentProviderPrefix = fallbackPref;
+  return {
+    exposedId: requestedValue,
+    providerId: fallbackPref,
+    target: `${fallbackPref}:${requestedValue}`,
+    route: null,
+  };
+}
+
+function resolveTarget(requestedValue, effort = currentEffort) {
+  return resolveModelAndProvider(requestedValue, null, effort).target;
+}
+
+function mapRawToRoute(rawValue) {
+  const fallbackExposed = lastRequestedExposedId || currentExposedModelId;
+  const fallbackProvider = currentProviderPrefix || "antigravity";
+  if (typeof rawValue !== "string" || !rawValue) {
+    return { exposedId: fallbackExposed, providerId: fallbackProvider };
+  }
+  if (rawValue === "default" && catalog.exposedList.length > 0) {
+    const entry = catalog.modelById.get(fallbackExposed) || catalog.exposedList[0];
+    const providerId =
+      (entry &&
+        ((selectedProviderByModel.get(entry.id) &&
+          entry.providers.some((p) => p.providerId === selectedProviderByModel.get(entry.id)) &&
+          selectedProviderByModel.get(entry.id)) ||
+          entry.primaryProvider)) ||
+      fallbackProvider;
+    return { exposedId: entry.id, providerId };
+  }
+
+  const exactHit =
+    catalog.routeByProviderAndRaw.get(rawValue) ||
+    catalog.routeByProviderAndRaw.get(rawValue.toLowerCase());
+  if (exactHit) {
+    return { exposedId: exactHit.exposedId, providerId: exactHit.providerId };
+  }
+
+  const colonIdx = rawValue.indexOf(":");
+  if (colonIdx > 0) {
+    const pref = rawValue.slice(0, colonIdx).toLowerCase();
+    if (catalog.providerPrefixes?.has(pref) || providerRegistry.byId.has(pref)) {
+      const rest = rawValue.slice(colonIdx + 1);
+      const hitExposed =
+        catalog.rawBareToExposed.get(rest) ||
+        catalog.rawBareToExposed.get(rest.toLowerCase()) ||
+        catalog.modelById.get(normalizeMergeKey(rest))?.id ||
+        rest;
+      return { exposedId: hitExposed, providerId: pref };
+    }
+  }
+
+  const exposedId =
+    catalog.rawBareToExposed.get(rawValue) ||
+    catalog.rawBareToExposed.get(rawValue.toLowerCase()) ||
+    catalog.modelById.get(normalizeMergeKey(extractBareModelSlug(rawValue)))?.id ||
+    fallbackExposed ||
+    rawValue;
+  const entry = catalog.modelById.get(exposedId);
+  if (entry && entry.providers.length > 0) {
+    const preferred =
+      (exposedId === lastRequestedExposedId ? currentProviderPrefix : null) ||
+      selectedProviderByModel.get(entry.id) ||
+      (lastRequestedExposedId ? null : entry.primaryProvider);
+    const validProvider =
+      preferred && entry.providers.some((p) => p.providerId === preferred)
+        ? preferred
+        : entry.primaryProvider;
+    return { exposedId: entry.id, providerId: validProvider };
+  }
+
+  return { exposedId, providerId: fallbackProvider };
 }
 
 function mapRawToExposed(rawValue) {
-  if (typeof rawValue !== "string" || !rawValue) return rawValue;
-  if (rawValue === "default" && catalog.exposedList.length > 0) {
-    return lastRequestedExposedId || catalog.exposedList[0].id;
-  }
-  if (catalog.rawToExposed.has(rawValue)) return catalog.rawToExposed.get(rawValue);
-  if (rawValue.includes(":")) {
-    const idx = rawValue.indexOf(":");
-    const prefix = rawValue.slice(0, idx).toLowerCase();
-    if (catalog.providerPrefixes?.has(prefix) || providerRegistry.byId.has(prefix)) {
-      const asSlash = `${prefix}/${rawValue.slice(idx + 1)}`;
-      if (catalog.idToTarget.has(asSlash)) return asSlash;
-    }
-  }
-  return lastRequestedExposedId || rawValue;
+  return mapRawToRoute(rawValue).exposedId;
 }
 
 const REASONING_OPTION_IDS = new Set([
@@ -1063,23 +1295,15 @@ const t3ModelReasoningMap = loadT3ModelReasoningMap();
 let advertisedJcodeEffortOptions = [];
 
 function buildModelReasoningMeta(entry) {
-  const exposedId = entry.id;
-  if (entry.providerPrefix === "antigravity") {
-    const agAccounts = listSelectableAntigravityAccounts(acpConfig.accountSource, {
-      t3Dir: T3_DIR,
-      jcodeDir: JCODE_DIR,
-      homeDir: HOME_DIR,
-    });
-    // Omit static reasoningEfforts on Antigravity models when Account selector is active
-    // so T3 Code probes each Antigravity model and discovers per-model `account` (category: "model_config")
-    if (agAccounts.length > 0) {
-      return undefined;
-    }
+  if (Array.isArray(entry?.providers) && entry.providers.length > 0) {
+    // Omit static _meta.reasoningEfforts so T3 Code probes models and discovers per-model `provider` (+ `account`)
+    return undefined;
   }
-  const bareSlug = (exposedId.includes("/") ? exposedId.slice(exposedId.indexOf("/") + 1) : exposedId).toLowerCase();
+  const exposedId = entry.id;
+  const bareSlug = extractBareModelSlug(exposedId).toLowerCase();
 
   // 1. Exact effort variants discovered from `jcode model list --json`
-  const vMap = catalog.variantsByExposedId.get(exposedId);
+  const vMap = entry?.providers?.[0]?.variants || null;
   if (vMap && vMap.size > 0) {
     const keys = [...vMap.keys()].sort((a, b) => {
       const ia = EFFORT_SORT_ORDER.indexOf(a);
@@ -1136,21 +1360,39 @@ function rewriteConfigOptions(configOptions) {
   if (!Array.isArray(configOptions)) return configOptions;
   const modelOpt = configOptions.find((opt) => opt && opt.id === "model");
   const rawModelVal = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : "";
-  const mappedModelFromOpts = rawModelVal ? mapRawToExposed(rawModelVal) : "";
-  const activeModelForConfig = mappedModelFromOpts || lastRequestedExposedId || currentExposedModelId;
-  const activeVariantMap = activeModelForConfig ? catalog.variantsByExposedId.get(activeModelForConfig) : null;
+  const mappedRoute = rawModelVal ? mapRawToRoute(rawModelVal) : null;
+  const activeModelForConfig = mappedRoute?.exposedId || lastRequestedExposedId || currentExposedModelId;
+  const activeProviderForConfig = mappedRoute?.providerId || getCurrentProviderPrefix();
+  if (activeModelForConfig) currentExposedModelId = activeModelForConfig;
+  if (activeProviderForConfig) currentProviderPrefix = activeProviderForConfig;
+
+  const activeEntry =
+    catalog.modelById.get(activeModelForConfig) ||
+    catalog.modelById.get(String(activeModelForConfig || "").toLowerCase());
+  const activeRoute =
+    activeEntry?.providers?.find((p) => p.providerId === activeProviderForConfig) ||
+    activeEntry?.providers?.[0] ||
+    null;
+  const activeVariantMap = activeRoute?.variants || null;
   const usesVariantEffort = Boolean(activeVariantMap && activeVariantMap.size > 0);
   const extractedEffort = usesVariantEffort ? extractEffortFromRawModel(rawModelVal) : null;
   const variantEffort = extractedEffort && activeVariantMap?.has(extractedEffort) ? extractedEffort : null;
 
-  const rewritten = [];
+  const providerOpt = buildProviderConfigOption(activeModelForConfig, activeProviderForConfig);
+  const accountOpt = buildAntigravityAccountConfigOption(activeModelForConfig, activeProviderForConfig);
+
+  let rewrittenModelOpt = null;
+  const otherOptions = [];
+  let sawReasoningOption = false;
+
   for (const opt of configOptions) {
-    if (!opt || opt.id === "account") continue;
+    if (!opt || opt.id === "account" || opt.id === "provider") continue;
     const isReasoningOption =
       opt.id === "reasoning_effort" ||
       opt.category === "thought_level" ||
       REASONING_OPTION_IDS.has(opt.id);
     if (isReasoningOption) {
+      sawReasoningOption = true;
       let effectiveCurrentValue = opt.currentValue;
       if (variantEffort) {
         currentEffort = variantEffort;
@@ -1169,7 +1411,7 @@ function rewriteConfigOptions(configOptions) {
           if (ia === -1 && ib === -1) return a.localeCompare(b);
           return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
         });
-        rewritten.push({
+        otherOptions.push({
           ...opt,
           currentValue: effectiveCurrentValue,
           name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
@@ -1186,7 +1428,7 @@ function rewriteConfigOptions(configOptions) {
         advertisedJcodeEffortOptions = formattedOptions
           .filter((o) => o && typeof o.value === "string" && o.value)
           .map((o) => ({ value: o.value, label: o.name || formatEffortLabel(o.value) }));
-        rewritten.push({
+        otherOptions.push({
           ...opt,
           currentValue: effectiveCurrentValue,
           name: toTitleCaseLabel(opt.name || "Reasoning Effort"),
@@ -1194,7 +1436,7 @@ function rewriteConfigOptions(configOptions) {
         });
         continue;
       }
-      rewritten.push({
+      otherOptions.push({
         ...opt,
         currentValue: effectiveCurrentValue,
         ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
@@ -1203,7 +1445,7 @@ function rewriteConfigOptions(configOptions) {
     }
     if (opt.id !== "model") {
       if (Array.isArray(opt.options) && opt.options.length > 0) {
-        rewritten.push({
+        otherOptions.push({
           ...opt,
           ...(typeof opt.name === "string" && opt.name ? { name: toTitleCaseLabel(opt.name) } : {}),
           options: opt.options.map((o) =>
@@ -1214,32 +1456,58 @@ function rewriteConfigOptions(configOptions) {
         });
         continue;
       }
-      rewritten.push(opt);
+      otherOptions.push(opt);
       continue;
     }
-    const mappedCurrent = mapRawToExposed(opt.currentValue);
-    if (mappedCurrent) currentExposedModelId = mappedCurrent;
     if (catalog.exposedList.length === 0) {
-      rewritten.push({ ...opt, currentValue: mappedCurrent });
+      rewrittenModelOpt = { ...opt, currentValue: activeModelForConfig };
       continue;
     }
     const options = catalog.exposedList.map((entry) => ({
       value: entry.id,
       name: entry.name,
     }));
-    if (mappedCurrent && !options.some((o) => o.value === mappedCurrent)) {
-      options.unshift({ value: mappedCurrent, name: formatExposedModelName(mappedCurrent) });
+    if (activeModelForConfig && !options.some((o) => o.value === activeModelForConfig)) {
+      options.unshift({
+        value: activeModelForConfig,
+        name: formatExposedModelName(activeModelForConfig),
+      });
     }
-    rewritten.push({
+    rewrittenModelOpt = {
       ...opt,
-      currentValue: mappedCurrent,
+      currentValue: activeModelForConfig,
       options,
+    };
+  }
+
+  if (usesVariantEffort && activeVariantMap && !sawReasoningOption) {
+    const variantKeys = [...activeVariantMap.keys()].sort((a, b) => {
+      const ia = EFFORT_SORT_ORDER.indexOf(a);
+      const ib = EFFORT_SORT_ORDER.indexOf(b);
+      if (ia === -1 && ib === -1) return a.localeCompare(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const effective = variantEffort ||
+      (activeVariantMap.has(currentEffort)
+        ? currentEffort
+        : PREFERRED_EFFORT_ORDER.find((e) => activeVariantMap.has(e)) || variantKeys[0]);
+    currentEffort = effective;
+    otherOptions.unshift({
+      id: "reasoning_effort",
+      name: "Reasoning Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: effective,
+      options: variantKeys.map((k) => ({ value: k, name: formatEffortLabel(k) })),
     });
   }
-  const accountOpt = buildAntigravityAccountConfigOption(activeModelForConfig);
-  if (accountOpt) {
-    rewritten.push(accountOpt);
-  }
+
+  const rewritten = [
+    ...(rewrittenModelOpt ? [rewrittenModelOpt] : []),
+    ...(providerOpt ? [providerOpt] : []),
+    ...otherOptions,
+    ...(accountOpt ? [accountOpt] : []),
+  ];
   if (rewritten.length > 0) {
     lastRewrittenConfigOptions = rewritten;
   }
@@ -1248,8 +1516,10 @@ function rewriteConfigOptions(configOptions) {
 
 function rewriteModelsBlock(models) {
   if (!models || typeof models !== "object") return models;
-  const mappedCurrent = mapRawToExposed(models.currentModelId);
+  const mappedRoute = mapRawToRoute(models.currentModelId);
+  const mappedCurrent = mappedRoute.exposedId;
   if (mappedCurrent) currentExposedModelId = mappedCurrent;
+  if (mappedRoute.providerId) currentProviderPrefix = mappedRoute.providerId;
   if (catalog.exposedList.length === 0) {
     return { ...models, currentModelId: mappedCurrent };
   }
@@ -1302,13 +1572,38 @@ function transformInbound(msg) {
 
   if (
     msg.method === "session/set_config_option" &&
+    msg.params.configId === "provider" &&
+    typeof msg.params.value === "string"
+  ) {
+    const activeExposed = lastRequestedExposedId || currentExposedModelId;
+    const rawProvider = msg.params.value.trim();
+    const resolvedProvider = resolveProviderId(rawProvider, providerRegistry) || rawProvider.toLowerCase();
+    const resolved = resolveModelAndProvider(activeExposed, resolvedProvider, currentEffort);
+    return {
+      ...msg,
+      params: {
+        ...msg.params,
+        configId: "model",
+        value: resolved.target,
+      },
+    };
+  }
+
+  if (
+    msg.method === "session/set_config_option" &&
     (msg.params.configId === "reasoning_effort" || REASONING_OPTION_IDS.has(msg.params.configId)) &&
     typeof msg.params.value === "string"
   ) {
     const eff = msg.params.value.trim().toLowerCase();
     if (eff) {
       const activeExposed = lastRequestedExposedId || currentExposedModelId;
-      const vMap = catalog.variantsByExposedId.get(activeExposed);
+      const entry =
+        catalog.modelById.get(activeExposed) ||
+        catalog.modelById.get(String(activeExposed || "").toLowerCase());
+      const activeRoute =
+        entry?.providers?.find((p) => p.providerId === getCurrentProviderPrefix()) ||
+        entry?.providers?.[0];
+      const vMap = activeRoute?.variants || null;
       if (vMap && vMap.has(eff) && msg.params.sessionId) {
         currentEffort = eff;
         return {
@@ -1672,11 +1967,23 @@ function notifyIfAccountSwitchedExternally(msg) {
 }
 
 function buildConfigOptionsSnapshot() {
-  const activeModel =
-    catalog.exposedList.length > 0 &&
-    !catalog.exposedList.some((e) => e.id === (lastRequestedExposedId || currentExposedModelId))
-      ? catalog.exposedList[0].id
-      : lastRequestedExposedId || currentExposedModelId;
+  const prevModel = lastRequestedExposedId || currentExposedModelId;
+  const matchedEntry =
+    catalog.modelById.get(prevModel) ||
+    catalog.modelById.get(String(prevModel || "").toLowerCase()) ||
+    null;
+  let activeModel = prevModel;
+  if (matchedEntry) {
+    activeModel = matchedEntry.id;
+    if (!matchedEntry.providers.some((p) => p.providerId === currentProviderPrefix)) {
+      currentProviderPrefix = matchedEntry.primaryProvider;
+      selectedProviderByModel.set(matchedEntry.id, matchedEntry.primaryProvider);
+    }
+  } else if (catalog.exposedList.length > 0) {
+    activeModel = catalog.exposedList[0].id;
+    currentProviderPrefix = catalog.exposedList[0].primaryProvider;
+    lastRequestedExposedId = activeModel;
+  }
   currentExposedModelId = activeModel;
   const modelOptions = catalog.exposedList.map((entry) => ({
     value: entry.id,
@@ -1716,6 +2023,43 @@ function emitConfigOptionsUpdate(sessionId) {
 
 function handleLocalConfigOption(msg) {
   if (!msg || msg.method !== "session/set_config_option" || !msg.params) return false;
+  if (msg.params.configId === "provider") {
+    const rawVal = typeof msg.params.value === "string" ? msg.params.value.trim() : "";
+    const activeModel = lastRequestedExposedId || currentExposedModelId;
+    const entry =
+      catalog.modelById.get(activeModel) ||
+      catalog.modelById.get(String(activeModel || "").toLowerCase()) ||
+      null;
+    if (entry) {
+      const resolvedId = resolveProviderId(rawVal, providerRegistry);
+      const matched = entry.providers.find(
+        (p) => p.providerId === rawVal.toLowerCase() || p.providerId === resolvedId
+      );
+      if (!matched) {
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+              code: -32602,
+              message: `Provider "${rawVal}" is not available for model "${entry.id}". Available: ${entry.providers.map((p) => p.providerId).join(", ")}`,
+            },
+          }) + "\n"
+        );
+        return true;
+      }
+    } else if (!rawVal) {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: "Missing provider value." },
+        }) + "\n"
+      );
+      return true;
+    }
+    return false;
+  }
   if (msg.params.configId !== "account") return false;
 
   const sessionId = typeof msg.params.sessionId === "string" ? msg.params.sessionId : "";
@@ -1823,7 +2167,7 @@ function formatProviderSummaryLines() {
   } catch {}
 
   const discoveredSet = new Set(catalog.allDiscoveredProviders || []);
-  const activeProviders = new Set(catalog.exposedList.map((e) => e.providerPrefix));
+  const activeProviders = new Set(catalog.modelsByProvider?.keys() || []);
   const allIds = Array.from(new Set([...discoveredSet, ...cfg.enabledProviders, ...cfg.disabledProviders])).sort();
 
   const lines = [
@@ -1924,9 +2268,12 @@ function handleLocalSlashCommand(msg) {
     const tokensCfg = readTokensConfig();
     const projectSkills = discoverSkillsInRoots(getProjectSkillRoots(sessionCwd));
     const totalSkills = discoverSkillsInRoots(getSkillSearchRoots(sessionCwd));
-    const activeProviders = [...new Set(catalog.exposedList.map((e) => e.providerPrefix))];
+    const activeModel = lastRequestedExposedId || currentExposedModelId;
+    const activeProvider = getCurrentProviderPrefix();
+    const activeProviders = [...(catalog.modelsByProvider?.keys() || [])];
     output = [
-      `Model:          ${lastRequestedExposedId || currentExposedModelId}`,
+      `Model:          ${activeModel} (${formatExposedModelName(activeModel)})`,
+      `Provider:       ${getProviderMenuLabel(activeProvider, providerRegistry)} (${activeProvider})`,
       `Effort:         ${formatEffortLabel(currentEffort)} (${currentEffort})`,
       `Account Source: ${acpConfig.accountSource}`,
       `Antigravity:    ${activeAg.alias}${activeAg.email ? ` (${activeAg.email})` : ""}`,
@@ -1979,7 +2326,7 @@ function handleLocalSlashCommand(msg) {
     maybeBackgroundRefreshModelsDev(acpConfig, JCODE_DIR, process.env);
     catalog = loadCatalog({ bypassCache: true });
     emitConfigOptionsUpdate(sessionId);
-    const providers = [...new Set(catalog.exposedList.map((e) => e.providerPrefix))];
+    const providers = [...(catalog.modelsByProvider?.keys() || [])];
     output = [
       `Cleared model caches and reloaded catalog (${catalog.exposedList.length} models across ${providers.length} providers: ${providers.join(", ") || "none"}).`,
       ...(clearedFiles.length > 0

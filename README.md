@@ -2,9 +2,10 @@
 
 Global CLI package that bridges **J-Code** into **T3 Code** (`acpRegistry`).
 
-- **Native T3 Account selector**: per-model `Account` submenu (`category: "model_config"`) inside T3 Code's model options popover for Antigravity models, supporting per-thread account isolation across T3 profiles and native J-Code/`agy` auth (`auto` | `t3` | `jcode`) — manual switching only (no ToS-risky auto-failover)
+- **Unified models & per-model `Provider` menu**: deduplicates models across providers into clean universal names (no `(AG)`/`(OAI)`/`(OC Go)` suffix) and exposes a native T3 Code `Provider` selector (`category: "model_config"`) per model
+- **Native T3 `Account` selector**: per-model `Account` submenu (`category: "model_config"`) inside T3 Code's model options popover for Antigravity models, supporting per-thread account isolation across T3 profiles and native J-Code/`agy` auth (`auto` | `t3` | `jcode`) — manual switching only (no ToS-risky auto-failover)
 - **Universal Model Naming**: 3-layer display formatter (`Local caches → models.dev/models.json (24h compact cache) → Dynamic Token Casing`) producing canonical names like `GLM-5.4`, `DeepSeek V4 Pro`, `GPT-6 Luna`, `MiniMax-M4`, `MiMo-V2.6-Pro`, `Qwen3.8 Flash`, and `Kimi K3.1 Pro` without hardcoded model tables
-- **All J-Code Providers**: dynamic provider registry (`jcode provider list --json`) supporting 54+ providers, multi-slash & colon model IDs (`openrouter/z-ai/glm-5.4`, `ollama/qwen3:32b`), provider filtering/ordering, and dynamic `/usage`
+- **All J-Code Providers**: dynamic provider registry (`jcode provider list --json`) supporting 54+ providers, multi-slash & colon model IDs (`z-ai/glm-5.4`, `qwen3:32b`), provider filtering/ordering, and dynamic `/usage`
 - **Skills & commands**: project + global `$skill` discovery (`.jcode`, `.agents`, `.claude`, `.codex`, `.gemini`, `.cursor`, `.opencode`, and Skillshare), `<user_request>` rewriting, and local 0-token slash commands
 - **MCP bridge**: full T3 Code Streamable HTTP/SSE MCP bridge (`t3-code`) with header forwarding, per-thread daemon isolation, and HTTP/SSE/stdio server multiplexing
 - **T3 UI support**: Tasks panel (`plan_update`), context compaction divider, inline tool token estimates, turn token footer, and combined wrapper + `jcode` version reporting

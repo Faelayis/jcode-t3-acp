@@ -226,34 +226,43 @@ describe("jcode-t3-acp CLI", () => {
       const availableModels = modelsBlock?.availableModels || [];
       assert.ok(availableModels.length > 0, "expected availableModels");
       const modelIds = availableModels.map((m) => m.modelId);
-      const firstIndex = (prefix: string) => modelIds.findIndex((id) => id.startsWith(prefix));
-      const agIdx = firstIndex("antigravity/");
-      const oaIdx = firstIndex("openai/");
-      const cpIdx = firstIndex("copilot/");
-      if (agIdx >= 0 && oaIdx >= 0) assert.ok(agIdx < oaIdx, "expected antigravity before openai");
-      if (oaIdx >= 0 && cpIdx >= 0) assert.ok(oaIdx < cpIdx, "expected openai before copilot");
-      const g4Idx = modelIds.indexOf("antigravity/gemini-4-hydrogen");
-      const g3Idx = modelIds.indexOf("antigravity/gemini-3-flash");
-      const g25Idx = modelIds.indexOf("antigravity/gemini-2.5-flash");
+      assert.equal(new Set(modelIds).size, modelIds.length, "expected deduplicated unified model IDs");
+      const firstIndex = (id: string) => modelIds.indexOf(id);
+      const g4Idx = firstIndex("gemini-4-hydrogen");
+      const oaiIdx = firstIndex("gpt-6-luna");
+      const cpIdx = firstIndex("claude-sonnet-4.6");
+      if (g4Idx >= 0 && oaiIdx >= 0) assert.ok(g4Idx < oaiIdx, "expected antigravity primary before openai primary");
+      if (oaiIdx >= 0 && cpIdx >= 0) assert.ok(oaiIdx < cpIdx, "expected openai primary before copilot primary");
+      const g3Idx = firstIndex("gemini-3-flash");
+      const g25Idx = firstIndex("gemini-2.5-flash");
       if (g4Idx >= 0 && g3Idx >= 0) assert.ok(g4Idx < g3Idx, "expected gemini-4 before gemini-3");
       if (g3Idx >= 0 && g25Idx >= 0) assert.ok(g3Idx < g25Idx, "expected gemini-3 before gemini-2.5");
-      const g4Model = availableModels.find((m) => m.modelId === "antigravity/gemini-4-hydrogen");
+      const g4Model = availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
       if (g4Model) {
-        assert.equal(g4Model.name, "Gemini 4 Hydrogen (AG)");
+        assert.equal(g4Model.name, "Gemini 4 Hydrogen");
       }
-      const glm54 = availableModels.find((m) => m.modelId === "opencode-go/glm-5.4");
+      const glm54 = availableModels.find((m) => m.modelId === "glm-5.4");
       if (glm54) {
-        assert.equal(glm54.name, "GLM-5.4 (OC Go)");
+        assert.equal(glm54.name, "GLM-5.4");
       }
-      const gpt6Luna = availableModels.find((m) => m.modelId === "openai/gpt-6-luna");
+      const gpt6Luna = availableModels.find((m) => m.modelId === "gpt-6-luna");
       if (gpt6Luna) {
-        assert.equal(gpt6Luna.name, "GPT-6 Luna (OAI)");
+        assert.equal(gpt6Luna.name, "GPT-6 Luna");
       }
       for (const m of availableModels) {
         assert.match(m.name, /^(?:[A-Z0-9]|o\d)/, `expected capitalized model display name, got "${m.name}"`);
         assert.ok(!m.name.includes("_"), `unexpected raw underscore in model display name "${m.name}"`);
+        assert.doesNotMatch(
+          m.name,
+          /\((?:AG|OAI|OAI API|Copilot|OC Go|OC Zen|OR|Z\.AI)\)$/,
+          `unexpected provider suffix on model display name "${m.name}"`
+        );
       }
       const configOptions = (sessionResp.result as { configOptions?: Array<Record<string, unknown>> })?.configOptions || [];
+      const providerOpt = configOptions.find((o) => o.id === "provider");
+      assert.ok(providerOpt, "expected provider configOption");
+      assert.equal(providerOpt.name, "Provider");
+      assert.equal(providerOpt.category, "model_config");
       const effortOpt = configOptions.find((o) => o.id === "reasoning_effort");
       assert.ok(effortOpt, "expected reasoning_effort configOption");
       assert.equal(effortOpt.name, "Reasoning Effort");
@@ -283,6 +292,7 @@ describe("jcode-t3-acp CLI", () => {
           `unexpected cross-project skill leaked: ${cmd.name} (${cmd.description})`
         );
       }
+      assert.match(statusText, /Provider:/);
       assert.match(statusText, /Effort:\s+Medium/);
       assert.match(statusText, /4 project/);
       assert.match(statusText, /Account Source:/);
@@ -1233,11 +1243,11 @@ rl.on("close", () => process.exit(0));
           ?.availableModels) || [];
       const modelSet = new Set(availableModels.map((m) => m.modelId));
 
-      if (modelSet.has("antigravity/gemini-4-hydrogen")) {
+      if (modelSet.has("gemini-4-hydrogen")) {
         const setModelResp = await req("session/set_config_option", {
           sessionId,
           configId: "model",
-          value: "antigravity/gemini-4-hydrogen",
+          value: "gemini-4-hydrogen",
         });
         assert.equal(setModelResp.error, undefined);
 
@@ -1248,7 +1258,7 @@ rl.on("close", () => process.exit(0));
         });
         assert.equal(setLowResp.error, undefined, `unexpected error setting low effort: ${JSON.stringify(setLowResp.error)}`);
         const lowConfigs = (setLowResp.result?.configOptions as ConfigOptionItem[] | undefined) || [];
-        assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "antigravity/gemini-4-hydrogen");
+        assert.equal(lowConfigs.find((c) => c.id === "model")?.currentValue, "gemini-4-hydrogen");
         assert.equal(lowConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "low");
 
         captureStatus = true;
@@ -1270,7 +1280,7 @@ rl.on("close", () => process.exit(0));
         assert.equal(highConfigs.find((c) => c.id === "reasoning_effort")?.currentValue, "high");
       }
 
-      const unsupportedCandidate = ["copilot/claude-sonnet-4.6", "antigravity/gemini-pro-orchestrator-neon"].find((id) =>
+      const unsupportedCandidate = ["claude-sonnet-4.6", "gemini-pro-orchestrator-neon"].find((id) =>
         modelSet.has(id)
       );
       if (unsupportedCandidate) {
@@ -1720,8 +1730,9 @@ const rl = require("node:readline").createInterface({ input: process.stdin, crlf
 let curModel = "antigravity:gemini-4-hydrogen-medium";
 let curEffort = "medium";
 function buildConfig() {
+  const bareModel = curModel.includes(":") ? curModel.slice(curModel.indexOf(":") + 1) : curModel;
   return [
-    { id: "model", name: "Model", category: "model", type: "select", currentValue: curModel, options: [] },
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: bareModel, options: [] },
     { id: "reasoning_effort", name: "Reasoning Effort", category: "thought_level", type: "select", currentValue: curEffort, options: [{ value: "medium", name: "Medium" }] },
   ];
 }
@@ -1831,12 +1842,28 @@ rl.on("line", (line) => {
         };
         const sid = result.sessionId;
 
-        const agModel = result.models.availableModels.find((m) => m.modelId === "antigravity/gemini-4-hydrogen");
+        const agModel = result.models.availableModels.find((m) => m.modelId === "gemini-4-hydrogen");
         assert.ok(agModel);
-        assert.equal(agModel._meta, undefined, "Antigravity models omit static _meta so T3 discovers Account option");
-        assert.ok(result.models.availableModels.some((m) => m.modelId === "zai/glm-5.4" && m.name === "GLM-5.4 (Z.AI)"));
-        assert.ok(result.models.availableModels.some((m) => m.modelId === "openrouter/z-ai/glm-5.4" && m.name === "GLM-5.4 (OR)"));
-        assert.ok(result.models.availableModels.some((m) => m.modelId === "ollama/qwen3:32b" && m.name === "Qwen3:32B (Ollama)"));
+        assert.equal(agModel.name, "Gemini 4 Hydrogen");
+        assert.equal(agModel._meta, undefined, "Models omit static _meta so T3 discovers Provider/Account options");
+        const glmMatches = result.models.availableModels.filter((m) => m.modelId === "glm-5.4");
+        assert.equal(glmMatches.length, 1, "Same model slug across OpenRouter and Z.AI must merge into one entry");
+        assert.equal(glmMatches[0].name, "GLM-5.4");
+        assert.ok(result.models.availableModels.some((m) => m.modelId === "qwen3:32b" && m.name === "Qwen3:32B"));
+        assert.ok(
+          result.models.availableModels.some((m) => m.modelId === "gemini-pro-orchestrator-neon" && m.name === "Orchestrator Neon") ||
+            result.models.availableModels.some((m) => m.modelId === "gemini-pro-orchestrator-neon" && m.name === "Gemini Pro Orchestrator Neon")
+        );
+
+        const provOpt = result.configOptions.find((c) => c.id === "provider");
+        assert.ok(provOpt, "expected Provider configOption");
+        assert.equal(provOpt.name, "Provider");
+        assert.equal(provOpt.category, "model_config");
+        assert.equal(provOpt.currentValue, "antigravity");
+        assert.deepEqual(
+          provOpt.options?.map((o) => ({ value: o.value, name: o.name })),
+          [{ value: "antigravity", name: "Antigravity" }]
+        );
 
         const accOpt = result.configOptions.find((c) => c.id === "account");
         assert.ok(accOpt, "expected Account configOption on Antigravity model");
@@ -1862,29 +1889,80 @@ rl.on("line", (line) => {
         const globalAfter = JSON.parse(fs.readFileSync(path.join(jcodeHome, "ag-active.json"), "utf8")) as { hash?: string };
         assert.equal(globalAfter.hash, hashA);
 
-        // Switch to OpenRouter multi-slash model -> hides Account option
-        const setOr = await req("session/set_config_option", {
+        // Switch to merged model "glm-5.4" -> shows Provider options [OpenRouter, Z.AI], hides Account
+        const setGlm = await req("session/set_config_option", {
           sessionId: sid,
           configId: "model",
-          value: "openrouter/z-ai/glm-5.4",
+          value: "glm-5.4",
         });
-        const orCfg = (setOr.result?.configOptions as typeof result.configOptions) || [];
-        assert.equal(orCfg.find((c) => c.id === "account"), undefined, "Account must not appear on non-Antigravity model");
+        const glmCfg = (setGlm.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(glmCfg.find((c) => c.id === "model")?.currentValue, "glm-5.4");
+        assert.equal(glmCfg.find((c) => c.id === "account"), undefined, "Account must not appear on non-Antigravity model");
+        const glmProv = glmCfg.find((c) => c.id === "provider");
+        assert.ok(glmProv, "expected Provider option on glm-5.4");
+        assert.equal(glmProv.currentValue, "openrouter");
+        assert.deepEqual(
+          glmProv.options?.map((o) => ({ value: o.value, name: o.name })),
+          [
+            { value: "openrouter", name: "OpenRouter" },
+            { value: "zai", name: "Z.AI" },
+          ]
+        );
+
+        // Switch Provider via Provider menu to "zai" -> sends "zai:glm-5.4" and stays on "zai" even when jcode echoes bare "glm-5.4"
+        const setProvZai = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "provider",
+          value: "zai",
+        });
+        assert.equal(setProvZai.error, undefined);
+        const zaiCfg = (setProvZai.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(zaiCfg.find((c) => c.id === "model")?.currentValue, "glm-5.4");
+        assert.equal(zaiCfg.find((c) => c.id === "provider")?.currentValue, "zai");
+
+        // Switch Provider back to "openrouter" -> sends "openrouter:z-ai/glm-5.4"
+        const setProvOr = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "provider",
+          value: "openrouter",
+        });
+        const orCfg = (setProvOr.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(orCfg.find((c) => c.id === "provider")?.currentValue, "openrouter");
+
+        // Invalid Provider for glm-5.4 returns -32602 locally
+        const badProv = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "provider",
+          value: "antigravity",
+        });
+        assert.ok(badProv.error);
+        assert.equal(badProv.error.code, -32602);
+
+        // Legacy prefixed model value still resolves cleanly to unified model + selected provider
+        const setLegacyZai = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "model",
+          value: "zai/glm-5.4",
+        });
+        const legacyCfg = (setLegacyZai.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(legacyCfg.find((c) => c.id === "model")?.currentValue, "glm-5.4");
+        assert.equal(legacyCfg.find((c) => c.id === "provider")?.currentValue, "zai");
 
         // Switch to Ollama colon model
         await req("session/set_config_option", {
           sessionId: sid,
           configId: "model",
-          value: "ollama/qwen3:32b",
+          value: "qwen3:32b",
         });
 
-        // Switch back to Antigravity -> Account returns with hashB selected and variant efforts
+        // Switch back to Antigravity model -> Account returns with hashB selected and variant efforts
         const setAgBack = await req("session/set_config_option", {
           sessionId: sid,
           configId: "model",
-          value: "antigravity/gemini-4-hydrogen",
+          value: "gemini-4-hydrogen",
         });
         const backCfg = (setAgBack.result?.configOptions as typeof result.configOptions) || [];
+        assert.equal(backCfg.find((c) => c.id === "provider")?.currentValue, "antigravity");
         assert.equal(backCfg.find((c) => c.id === "account")?.currentValue, `t3:${hashB}`);
         assert.deepEqual(
           backCfg.find((c) => c.id === "reasoning_effort")?.options?.map((o) => o.value),
@@ -1899,7 +1977,7 @@ rl.on("line", (line) => {
         assert.ok(promptRes.error, "expected 429 error returned directly");
         assert.match(promptRes.error.message || "", /429/);
 
-        // /provider disable zai hides zai/* and emits config_option_update
+        // /provider disable zai removes zai from glm-5.4 provider options and emits config_option_update
         const updatesBefore = updates.length;
         await req("session/prompt", {
           sessionId: sid,
@@ -1910,10 +1988,16 @@ rl.on("line", (line) => {
           .slice(updatesBefore)
           .find((u) => (u.params?.update as { sessionUpdate?: string })?.sessionUpdate === "config_option_update");
         assert.ok(cfgUpdate);
-        const updatedModels =
-          ((cfgUpdate.params?.update as { configOptions?: Array<{ id: string; options?: Array<{ value: string }> }> })
-            ?.configOptions?.find((c) => c.id === "model")?.options) || [];
-        assert.equal(updatedModels.some((o) => o.value.startsWith("zai/")), false);
+        const glmAfterDisable = await req("session/set_config_option", {
+          sessionId: sid,
+          configId: "model",
+          value: "glm-5.4",
+        });
+        const glmAfterCfg = (glmAfterDisable.result?.configOptions as typeof result.configOptions) || [];
+        assert.deepEqual(
+          glmAfterCfg.find((c) => c.id === "provider")?.options?.map((o) => o.value),
+          ["openrouter"]
+        );
 
         // /clear deletes T3 learned acp-model-options cache & models-dev cache cleanly
         assert.equal(fs.existsSync(t3ModelOptsPath), true);
@@ -1935,8 +2019,16 @@ rl.on("line", (line) => {
           false,
           "account option must be handled locally and never forwarded to jcode"
         );
+        assert.equal(
+          logged.some((m) => m.method === "session/set_config_option" && m.params?.configId === "provider"),
+          false,
+          "provider option must be rewritten to model=provider:target before reaching jcode"
+        );
         assert.ok(
           logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "openrouter:z-ai/glm-5.4")
+        );
+        assert.ok(
+          logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "zai:glm-5.4")
         );
         assert.ok(
           logged.some((m) => m.method === "session/set_config_option" && m.params?.value === "ollama:qwen3:32b")
